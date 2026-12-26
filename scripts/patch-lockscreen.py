@@ -3,60 +3,21 @@
 patch-lockscreen.py
 Applies or reverts biometric responsiveness enhancements to KDE Plasma's LockScreenUi.qml.
 
-Fixes addressed:
-1. Message replacement & non-interactive PAM signal forwarding: forwards messages from
-   /etc/pam.d/kde-fingerprint (onNoninteractiveInfo / onNoninteractiveError) to handleMessage()
-   and replaces stale fingerprint status lines instead of stacking them.
-2. Inactivity fadeout suppression: keeps lockscreen UI active while biometric sensor is initializing,
-   scanning, or re-initializing so the screen does not close after a failed attempt.
-3. Safe auth trigger & heartbeat pause: avoids invoking authenticator.startAuthenticating() when
-   transitioning to invisible, pauses the 1000ms heartbeat timer after fingerprint timeout/exhaustion
-   until fadeout or wake, and never calls authenticator.stopAuthenticating() outside onSucceeded().
-4. Multi-monitor boundary exit protection: prevents onExited / ActiveScreenMonitor from prematurely
-   closing the lockscreen UI when the mouse cursor crosses display edges during biometric operations.
-5. Upgrade-safe & idempotent: refreshes .orig-bio whenever plasma-desktop updates LockScreenUi.qml
-   and exits cleanly without writing if already patched (safe for systemd.path PathChanged= watches).
+All 10 upstream QML patch blocks are validated atomically so Plasma updates never
+produce a silently half-patched lockscreen.
 """
 
-import sys
 import os
 import shutil
+import sys
 
 DEFAULT_LOCKSCREEN_QML = "/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen/LockScreenUi.qml"
 
-
-def apply_patch(qml_path, force=False):
-    if not os.path.isfile(qml_path):
-        print(f"Error: '{qml_path}' not found.", file=sys.stderr)
-        return False
-
-    with open(qml_path, "r", encoding="utf-8") as f:
-        live_content = f.read()
-
-    backup_path = qml_path + ".orig-bio"
-
-    # If the live file is already patched with the current schema and --force was not requested, do nothing (idempotent for systemd.path)
-    if (
-        "biometricActive" in live_content
-        and "!parent.biometricPaused" in live_content
-        and "onNoninteractiveInfo" in live_content
-        and not force
-    ):
-        print(f"'{qml_path}' is already patched.")
-        return True
-
-    # If the live file is unpatched (fresh install or overwritten by a plasma-desktop RPM update),
-    # refresh the backup from the current unpatched upstream file.
-    if "biometricActive" not in live_content or not os.path.isfile(backup_path):
-        shutil.copy2(qml_path, backup_path)
-        print(f"Updated upstream backup at '{backup_path}'.")
-
-    with open(backup_path, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    # 1. Update handleMessage to ignore empty strings, track terminal biometric pause state,
-    #    replace fingerprint messages, and refresh fadeout timer
-    old_handle = """    function handleMessage(msg) {
+# Declarative table of (name, old_block, new_block, verification_marker)
+_QML_PATCHES = (
+    (
+        "handleMessage",
+        """    function handleMessage(msg) {
         if (!msg) {
             return;
         }
@@ -68,18 +29,18 @@ def apply_patch(qml_path, force=False):
             root.notification += "\\n" + msg
         }
         lockScreenRoot.uiVisible = true
-    }"""
-
-    new_handle = """    function handleMessage(msg) {
+    }""",
+        """    function handleMessage(msg) {
         if (!msg) {
             return;
         }
-        if (msg.includes("Falling back") || msg.includes("Adjust finger or use password") || msg.includes("not '")) {
+        const isFp = msg.startsWith("[Fingerprint") || msg.startsWith("Fingerprint");
+        if (isFp && (msg.includes("Falling back") || msg.includes("Adjust finger or use password") || msg.includes("Scanned finger belongs to"))) {
             lockScreenRoot.biometricPaused = true;
-        } else if (msg.startsWith("[Fingerprint") || msg.startsWith("Fingerprint")) {
+        } else if (isFp) {
             lockScreenRoot.biometricPaused = false;
         }
-        if (!root.notification || msg.startsWith("[Fingerprint") || msg.startsWith("Fingerprint")) {
+        if (!root.notification || isFp) {
             root.notification = msg;
         } else if (root.notification.includes(msg)) {
             root.notificationRepeated();
@@ -88,21 +49,19 @@ def apply_patch(qml_path, force=False):
         }
         lockScreenRoot.uiVisible = true;
         fadeoutTimer.restart();
-    }"""
-
-    if old_handle in content:
-        content = content.replace(old_handle, new_handle, 1)
-
-    # 2. Forward non-interactive fingerprint messages (/etc/pam.d/kde-fingerprint) to handleMessage
-    old_prompt_secret = """        function onPromptForSecretChanged() {
+    }""",
+        'msg.includes("Scanned finger belongs to")',
+    ),
+    (
+        "noninteractive signals",
+        """        function onPromptForSecretChanged() {
             mainBlock.showPassword = false;
             mainBlock.mainPasswordBox.forceActiveFocus();
             if (lockScreenUi.showPrompt) {
                 lockScreenUi.handleMessage(authenticator.promptForSecret);
             }
-        }"""
-
-    new_prompt_secret = """        function onPromptForSecretChanged() {
+        }""",
+        """        function onPromptForSecretChanged() {
             mainBlock.showPassword = false;
             mainBlock.mainPasswordBox.forceActiveFocus();
             if (lockScreenUi.showPrompt) {
@@ -120,20 +79,18 @@ def apply_patch(qml_path, force=False):
             if (noninteractiveAuthenticator.errorMessage) {
                 lockScreenUi.handleMessage(noninteractiveAuthenticator.errorMessage);
             }
-        }"""
-
-    if old_prompt_secret in content:
-        content = content.replace(old_prompt_secret, new_prompt_secret, 1)
-
-    # 3. Reset notification state on suspend so waking from sleep starts a fresh fingerprint scan
-    old_suspend = """    Connections {
+        }""",
+        "onNoninteractiveInfo",
+    ),
+    (
+        "suspend reset",
+        """    Connections {
         target: sessionManagement
         function onAboutToSuspend() {
             root.clearPassword();
         }
-    }"""
-
-    new_suspend = """    Connections {
+    }""",
+        """    Connections {
         target: sessionManagement
         function onAboutToSuspend() {
             root.clearPassword();
@@ -142,30 +99,27 @@ def apply_patch(qml_path, force=False):
             lockScreenRoot.uiVisible = true;
             fadeoutTimer.restart();
         }
-    }"""
-
-    if old_suspend in content:
-        content = content.replace(old_suspend, new_suspend, 1)
-
-    # 4. Add biometricActive and biometricPaused to lockScreenRoot
-    old_block_ui = """        property bool uiVisible: false
+    }""",
+        "lockScreenRoot.biometricPaused = false;\n            lockScreenRoot.uiVisible = true;",
+    ),
+    (
+        "biometricActive properties",
+        """        property bool uiVisible: false
         property bool seenPositionChange: false
-        property bool blockUI: containsMouse && (mainStack.depth > 1 || mainBlock.mainPasswordBox.text.length > 0 || Keyboards.KWinVirtualKeyboard.visible)"""
-
-    new_block_ui = """        property bool uiVisible: false
+        property bool blockUI: containsMouse && (mainStack.depth > 1 || mainBlock.mainPasswordBox.text.length > 0 || Keyboards.KWinVirtualKeyboard.visible)""",
+        """        property bool uiVisible: false
         property bool seenPositionChange: false
         property bool biometricPaused: false
         readonly property bool biometricActive: (root.notification.startsWith("[Fingerprint") || root.notification.startsWith("Fingerprint"))
             && !root.notification.includes("Falling back")
             && !root.notification.includes("Adjust finger or use password")
-            && !root.notification.includes("not '")
-        property bool blockUI: (containsMouse && (mainStack.depth > 1 || mainBlock.mainPasswordBox.text.length > 0 || Keyboards.KWinVirtualKeyboard.visible)) || biometricActive"""
-
-    if old_block_ui in content:
-        content = content.replace(old_block_ui, new_block_ui, 1)
-
-    # 5. Guard authenticator.startAuthenticating() inside if (uiVisible) and reset biometricPaused across visibility transitions
-    old_on_ui_visible = """        onUiVisibleChanged: {
+            && !root.notification.includes("Scanned finger belongs to")
+        property bool blockUI: (containsMouse && (mainStack.depth > 1 || mainBlock.mainPasswordBox.text.length > 0 || Keyboards.KWinVirtualKeyboard.visible)) || biometricActive""",
+        "readonly property bool biometricActive:",
+    ),
+    (
+        "onUiVisibleChanged guard",
+        """        onUiVisibleChanged: {
             if (uiVisible) {
                 Window.window.requestActivate();
             }
@@ -176,9 +130,8 @@ def apply_patch(qml_path, force=False):
                 fadeoutTimer.restart();
             }
             authenticator.startAuthenticating();
-        }"""
-
-    new_on_ui_visible = """        onUiVisibleChanged: {
+        }""",
+        """        onUiVisibleChanged: {
             biometricPaused = false;
             if (uiVisible) {
                 Window.window.requestActivate();
@@ -190,47 +143,42 @@ def apply_patch(qml_path, force=False):
             } else if (uiVisible) {
                 fadeoutTimer.restart();
             }
-        }"""
-
-    if old_on_ui_visible in content:
-        content = content.replace(old_on_ui_visible, new_on_ui_visible, 1)
-
-    # 6. Pause 1000ms heartbeat Timer once fingerprint scan times out, fails, or hits wrong user until fadeout/wake resets biometricPaused
-    old_heartbeat = """        Timer { // heart beat keeping the backend active for as long as we are in visible state
+        }""",
+        "onUiVisibleChanged: {\n            biometricPaused = false;",
+    ),
+    (
+        "heartbeat pause",
+        """        Timer { // heart beat keeping the backend active for as long as we are in visible state
             interval: 1000
             running: !authenticator.unlocked && parent.uiVisible
             repeat: true
             onTriggered: authenticator.startAuthenticating()
-        }"""
-
-    new_heartbeat = """        Timer { // heart beat keeping the backend active for as long as we are in visible state
+        }""",
+        """        Timer { // heart beat keeping the backend active for as long as we are in visible state
             interval: 1000
             running: !authenticator.unlocked && parent.uiVisible && !parent.biometricPaused
             repeat: true
             onTriggered: authenticator.startAuthenticating()
-        }"""
-
-    if old_heartbeat in content:
-        content = content.replace(old_heartbeat, new_heartbeat, 1)
-
-    # 7. Prevent ActiveScreenMonitor from closing UI when blockUI is active
-    old_active_screen = """            onActiveChanged: {
+        }""",
+        "!parent.biometricPaused",
+    ),
+    (
+        "active screen blockUI guard",
+        """            onActiveChanged: {
                 if(!active) {
                     lockScreenRoot.uiVisible = false;
                 }
-            }"""
-
-    new_active_screen = """            onActiveChanged: {
+            }""",
+        """            onActiveChanged: {
                 if(!active && !lockScreenRoot.blockUI) {
                     lockScreenRoot.uiVisible = false;
                 }
-            }"""
-
-    if old_active_screen in content:
-        content = content.replace(old_active_screen, new_active_screen, 1)
-
-    # 8. Clear notification and pause state on Escape key press so next wake-up starts fresh fingerprint auth
-    old_escape = """        Keys.onEscapePressed: {
+            }""",
+        "if(!active && !lockScreenRoot.blockUI)",
+    ),
+    (
+        "escape key reset",
+        """        Keys.onEscapePressed: {
             // If the escape key is pressed, kscreenlocker will turn off the screen.
             // We do not want to show the password prompt in this case.
             if (uiVisible) {
@@ -240,9 +188,8 @@ def apply_patch(qml_path, force=False):
                 }
                 root.clearPassword();
             }
-        }"""
-
-    new_escape = """        Keys.onEscapePressed: {
+        }""",
+        """        Keys.onEscapePressed: {
             // If the escape key is pressed, kscreenlocker will turn off the screen.
             // We do not want to show the password prompt in this case.
             if (uiVisible) {
@@ -254,13 +201,12 @@ def apply_patch(qml_path, force=False):
                 root.notification = "";
                 biometricPaused = false;
             }
-        }"""
-
-    if old_escape in content:
-        content = content.replace(old_escape, new_escape, 1)
-
-    # 9. Extend fadeoutTimer interval, clear stale notification on fadeout, and protect notificationRemoveTimer
-    old_timers = """        Timer {
+        }""",
+        'root.clearPassword();\n                root.notification = "";\n                biometricPaused = false;',
+    ),
+    (
+        "fadeout and notification timers",
+        """        Timer {
             id: fadeoutTimer
             interval: 10000
             onTriggered: {
@@ -274,9 +220,8 @@ def apply_patch(qml_path, force=False):
             id: notificationRemoveTimer
             interval: 3000
             onTriggered: root.notification = ""
-        }"""
-
-    new_timers = """        Timer {
+        }""",
+        """        Timer {
             id: fadeoutTimer
             interval: 15000
             onTriggered: {
@@ -297,41 +242,66 @@ def apply_patch(qml_path, force=False):
                     root.notification = root.notification.split("\\n")[0];
                 }
             }
-        }"""
-
-    if old_timers in content:
-        content = content.replace(old_timers, new_timers, 1)
-
-    # 10. Ensure authenticator starts on initial component load
-    old_completed = "        Component.onCompleted: launchAnimation.start();"
-    new_completed = """        Component.onCompleted: {
+        }""",
+        "interval: 15000",
+    ),
+    (
+        "initial component auth start",
+        "        Component.onCompleted: launchAnimation.start();",
+        """        Component.onCompleted: {
             launchAnimation.start();
             authenticator.startAuthenticating();
-        }"""
-    if old_completed in content:
-        content = content.replace(old_completed, new_completed, 1)
+        }""",
+        "launchAnimation.start();\n            authenticator.startAuthenticating();",
+    ),
+)
 
-    required_markers = (
-        ("handleMessage", 'msg.startsWith("[Fingerprint")'),
-        ("noninteractive signals", "onNoninteractiveInfo"),
-        ("biometricActive", "biometricActive"),
-        ("heartbeat pause", "!parent.biometricPaused"),
-        ("fadeout timer", "interval: 15000"),
-    )
-    missing_markers = [name for name, marker in required_markers if marker not in content]
-    if missing_markers:
+
+def _is_fully_patched(text):
+    return all(marker in text for _, _, _, marker in _QML_PATCHES)
+
+
+def apply_patch(qml_path, force=False):
+    if not os.path.isfile(qml_path):
+        print(f"Error: '{qml_path}' not found.", file=sys.stderr)
+        return False
+
+    with open(qml_path, "r", encoding="utf-8") as f:
+        live_content = f.read()
+
+    backup_path = qml_path + ".orig-bio"
+
+    if _is_fully_patched(live_content) and not force:
+        print(f"'{qml_path}' is already patched.")
+        return True
+
+    # Refresh backup when the live file is unpatched (fresh install or overwritten by package update)
+    if "biometricActive" not in live_content or not os.path.isfile(backup_path):
+        shutil.copy2(qml_path, backup_path)
+        print(f"Updated upstream backup at '{backup_path}'.")
+
+    with open(backup_path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    missing_blocks = []
+    for name, old_block, new_block, marker in _QML_PATCHES:
+        if old_block in content:
+            content = content.replace(old_block, new_block, 1)
+        if marker not in content:
+            missing_blocks.append(name)
+
+    if missing_blocks:
         print(
-            f"Error: Failed to match expected QML blocks ({', '.join(missing_markers)}) in '{qml_path}'.",
+            f"Error: Failed to match expected QML blocks ({', '.join(missing_blocks)}) in '{qml_path}'.",
             file=sys.stderr,
         )
         return False
 
     orig_mode = os.stat(qml_path).st_mode
-    tmp_path = qml_path + ".tmp"
+    tmp_path = f"{qml_path}.tmp.{os.getpid()}"
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(content)
     os.chmod(tmp_path, orig_mode)
-
     os.replace(tmp_path, qml_path)
     print(f"Successfully applied biometric enhancements to '{qml_path}'.")
     return True
@@ -359,12 +329,7 @@ def main():
 
     action = args[0]
     qml_path = args[1] if len(args) > 1 else DEFAULT_LOCKSCREEN_QML
-
-    if action == "--apply":
-        success = apply_patch(qml_path, force=force)
-    else:
-        success = revert_patch(qml_path)
-
+    success = apply_patch(qml_path, force=force) if action == "--apply" else revert_patch(qml_path)
     sys.exit(0 if success else 1)
 
 

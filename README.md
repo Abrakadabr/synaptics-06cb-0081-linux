@@ -49,7 +49,7 @@ Confirmed working on laptops equipped with the Synaptics WBDI USB ID `06cb:0081`
 +--------------------------------------------+--------------------------------------+
 | Headless Container Layer (ghcr.io / localhost/wine:validity)                      |
 |                                                                                   |
-|   wine64 identify.exe identify                                                    |
+|   wine64 ./identify.exe                                                           |
 |           |                                                                       |
 |           v                                                                       |
 |   synawudfbiousb.dll (Patched Lenovo 5.5.2731.1050 Driver)                        |
@@ -87,10 +87,10 @@ sudo bash install.sh
 
 The installer will automatically:
 1. Verify `06cb:0081` hardware presence via `lsusb`.
-2. Check and install system prerequisites (`podman`, `python3`, `usbutils`, `zstd`, `fuse-overlayfs`, `innoextract`, `curl`) across Fedora, Ubuntu, Debian, or Arch Linux.
-3. Set up `/opt/synaptics-bio` structure and secure configuration permissions (`0755` directory, `0644` configs).
-4. Download the official Lenovo OEM driver (`huy103af07m6.exe`), extract required DLLs, verify SHA-256 checksums, and apply the Wine UMDF crash patch.
-5. Configure shared multi-user static container storage in `/usr/share/synaptics-bio/containers-storage` (`localhost/wine:validity`).
+2. Check and install any missing system prerequisites (`podman`, `python3`, `usbutils`, `zstd`, `fuse-overlayfs`, `innoextract`, `curl`) across Fedora, Ubuntu, Debian, or Arch Linux.
+3. Set up `/opt/synaptics-bio` structure (`0755` directory, `0644` configs) and synthesize `/opt/synaptics-bio/identify.exe` from the canonical stripped `src/enroll.exe` harness.
+4. Download (or verify existing) official Lenovo OEM driver (`huy103af07m6.exe`), extract required DLLs, verify SHA-256 checksums, and apply the Wine UMDF crash patch.
+5. Configure shared multi-user static container storage in `/usr/share/synaptics-bio/containers-storage` (`localhost/wine:validity`; override or pin a digest via `GHCR_IMAGE=<image@sha256:...>`).
 6. Install udev permissions (`/etc/udev/rules.d/70-synaptics-bio.rules`), CLI helper tools to `/usr/local/bin/`, systemd-tmpfiles rule (`/etc/tmpfiles.d/synaptics-bio.conf`), and sleep/resume hooks.
 7. Configure PAM authentication stack for `sudo`, KDE Plasma lock screen, and Polkit (`/etc/pam.d/polkit-1`) with automatic `.orig-bio` backups, and apply KDE lockscreen UI responsiveness enhancements if detected.
 
@@ -266,8 +266,10 @@ sudo rm -f /run/synaptics-bio/disable-bio-auth
 
 ### View Real-Time Authentication Logs
 ```bash
-# Sudo & administrative elevation logs:
+# Sudo, enrollment, and deletion administrative logs:
 sudo tail -f /var/log/synaptics-bio-auth.log
+sudo tail -f /var/log/synaptics-bio-enroll.log
+sudo tail -f /var/log/synaptics-bio-delete.log
 
 # Desktop lock screen session logs:
 tail -f "/run/user/$(id -u)/synaptics-bio-auth.log"
@@ -286,7 +288,7 @@ To restore your system completely to its original state:
 ```bash
 sudo bash uninstall.sh
 ```
-This restores original PAM files from `.orig-bio` backups, removes udev rules, systemd-tmpfiles rules, sleep hooks, and CLI tools, reverts KDE lockscreen QML modifications, and backs up `/opt/synaptics-bio` keys and calibration data to `/opt/synaptics-bio.backup`.
+This restores original PAM files from `.orig-bio` backups, removes udev rules, systemd-tmpfiles rules, sleep hooks, logs, per-user isolated container caches (`~/.local/share/synaptics-bio`), and CLI tools, reverts KDE lockscreen QML modifications, and backs up `/opt/synaptics-bio` keys and calibration data to `/opt/synaptics-bio.backup`.
 
 ---
 

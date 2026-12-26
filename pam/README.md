@@ -1,6 +1,6 @@
 # PAM Biometric Authentication Integration Guide
 
-This directory contains configuration snippets and documentation for integrating the Synaptics 06cb:0081 Match-on-Sensor biometric helper (`synaptics-bio-auth`) into the Linux Pluggable Authentication Modules (PAM) stack.
+This document describes how `install.sh` integrates the Synaptics 06cb:0081 Match-on-Sensor biometric helper (`synaptics-bio-auth`) into the Linux Pluggable Authentication Modules (PAM) stack, along with reference rules for additional services.
 
 ---
 

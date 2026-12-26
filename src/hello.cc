@@ -18,8 +18,6 @@
 #define NTDDI_VERSION NTDDI_WIN7
 #include "winbio_ioctl.h"
 
-#include "breakpoints.h"
-
 extern "C" {
 HRESULT WINAPI PropVariantToInt32(REFPROPVARIANT propvarIn, LONG *ret);
 
@@ -1913,492 +1911,6 @@ getDatabaseSize()
 }
 
 void
-blah()
-{
-    puts("blah");
-}
-
-void
-handle_blah(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    printf("Yay! Breakpoints work\n");
-}
-
-void
-handle_trace(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    
-    printf("Trace: %s:%lld\n", ctx->Rcx, ctx->Rdx);
-}
-
-void
-handle_reset_calib_data_and_calibrate(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    printf("reset_calib_data_and_calibrate:\n");
-    print_regs(ExceptionInfo);
-}
-
-void
-handle_calibrate_iteration(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    printf("==========================================================================================\n");
-    printf("                          PHASE %d\n", ExceptionInfo->ContextRecord->Rdx);
-    printf("==========================================================================================\n");
-}
-
-const uint8_t target[] = { 
-//0x4e, 0x00, 0x28, 0x00, 0xfb, 0xb2, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x30, 0x00, 0x00, 0x00, 0x87, 0x00, 0x02, 0x00, 0x67, 0x00, 0x0a, 0x00, 0x01, 0x80, 0x00, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x0b, 0x19, 0x00, 0x00, 0x88, 0x13, 0xb8, 0x0b, 0x01, 0x09, 0x10, 0x00, 
-//0x17, 0x00, 0x00, 0x00, 
-'n', 0x23, 0x00, 0x00, 0x00, 0x20, 0x00, 0x08, 0x00, 0x00, 0x20, 0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0x32, 0x00, 0x74, 0x00, 0x00, 0x00, 0x00, 0x80, 0x20, 0x20, 0x04, 0x00, 0x24, 0x20, 0x00, 0x00, 0x50, 0x20, 0x77, 0x36, 0x28, 0x20, 0x01, 0x00, 0x30, 0x20, 0x01, 0x00, 0x3c, 0x20, 0x80, 0x00, 0x08, 0x21, 0x38, 0x00, 0x0c, 0x21, 0x00, 0x00, 0x48, 0x21, 0x07, 0x00, 0x4c, 0x21, 0x00, 0x00, 0x58, 0x20, 0x00, 0x00, 0x5c, 0x20, 0x00, 0x00, 0x60, 0x20, 
-};
-
-
-void
-handle_malloc(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint8_t *rax = (uint8_t *)ctx->Rax;
-    uint32_t len = (uint32_t)rsp[5+1];
-    size_t i;
-    
-    printf("malloc %ld: %p\n", len, rax);
-    if(len == 13440) {
-
-        for(i=0;i<40;i++) {
-            printf("    %016llx\n", rsp[i]);
-        }
-    }
-
-    if(len == 728) {
-        printf("Allocating BiometricDevice!\n");
-    }
-}
-
-void
-handle_memmove(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint8_t *dst = (uint8_t*)rsp[1+5];
-    uint8_t *src = (uint8_t*)rsp[2+5];
-    size_t len = (uint32_t)rsp[3+5];
-    //uint8_t *src = (uint8_t*)ctx->Rdx;
-    //uint8_t *dst = (uint8_t*)ctx->Rcx;
-    //size_t len = ctx->R8;
-    size_t i;
-
-    printf("memmove %p -> %p (%lld): ", src, dst, len);
-    for(i=0;i<len;i++)
-        printf("%02x", src[i]);
-    puts("");
-
-    if(len >= sizeof(target) && memcmp(src, target, sizeof(target)) == 0) {
-        for(i=0;i<40;i++) {
-            printf("    %016llx\n", rsp[i]);
-        }
-    }
-}
-
-void
-handle_x(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint8_t *src = (uint8_t*)ctx->Rcx;
-    int i;
-
-    printf("set sensor type before: ");
-    for(i=0;i<0x40;i++)
-        printf("%02x", src[i]);
-    puts("");
-}
-
-void
-handle_x_end(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint8_t *src, *dst;
-    int i;
-
-    //print_regs(ExceptionInfo);
-    rsp += 0x78/8;
-    printf("arg_0=%016llx\n", rsp[0x8/8]);
-    printf("arg_8=%016llx\n", rsp[0x10/8]);
-    printf("arg_10=%016llx\n", rsp[0x18/8]);
-    printf("arg_18=%016llxd\n", rsp[0x20/8]);
-
-    src = (uint8_t *)rsp[0x8/8];
-    printf("set sensor type after: ");
-    for(i=0;i<0x40;i++)
-        printf("%02x", src[i]);
-    puts("");
-}
-
-void
-print_biometric_device(uint64_t *rcx)
-{
-    size_t i, j;
-
-    printf("Biometric device: %p\n", rcx);
-    for(i=0;i<140;i++) {
-        printf("    %04llx: 0x%016llx\n", i*8, rcx[i]);
-        if(i*8 == 0x28) { // device/fw info (as returned by cmd_01)
-            uint64_t *f28 = (uint64_t *)rcx[i];
-            for(j=0;j<10;j++) {
-                printf("        %04llx: 0x%016llx\n", j*8, f28[j]);
-            }
-        }
-
-        if(i*8 == 0x288) { // calibration info
-            uint64_t *f28 = (uint64_t *)rcx[i];
-            for(j=0;j<40;j++) {
-                printf("        %04llx: 0x%016llx\n", j*8, f28[j]);
-                if(j*8 == 0x80 && f28[j]) {
-                    uint8_t *cal_blob = (uint8_t *)f28[j];
-                    int k;
-                    printf("            Calibration blob: ");
-                    for(k=0;k<0x80;k++) {
-                        printf("%02x", cal_blob[k]);
-                    }
-                    printf("...\n");
-                }
-
-                if(j*8 == 0x68 && f28[j]) {
-                    uint8_t *cal_blob = (uint8_t *)f28[j];
-                    int k;
-                    printf("            field_68: ");
-                    for(k=0;k<0x80;k++) {
-                        printf("%02x", cal_blob[k]);
-                    }
-                    printf("...\n");
-                }
-
-                if(j*8 == 0x98 && f28[j]) {
-                    uint8_t *cal_blob = (uint8_t *)f28[j];
-                    int k;
-                    printf("            Calibration blob2: ");
-                    for(k=0;k<0x80;k++) {
-                        printf("%02x", cal_blob[k]);
-                    }
-                    printf("...\n");
-                }
-            }
-        }
-    }
-}
-
-void
-handle_line_update(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint64_t *rcx = (uint64_t *)ctx->Rcx;
-
-    //print_regs(ExceptionInfo);
-    print_biometric_device(rcx);
-}
-
-void
-pp(uint64_t *tmp)
-{
-    printf(" %016llx %016llx\n", tmp[0], tmp[1]);
-}
-
-void
-handle_create_line_transform_segment(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    size_t i, j;
-
-    pp((uint64_t *)ctx->Rcx);
-    pp((uint64_t *)ctx->Rdx);
-    pp((uint64_t *)ctx->R8);
-    pp((uint64_t *)ctx->R9);
-    pp((uint64_t *)rsp[6]);
-    pp((uint64_t *)rsp[7]);
-
-    print_regs(ExceptionInfo);
-    for(i=0;i<40;i++) {
-        printf("    %016llx\n", rsp[i]);
-    }
-}
-
-void
-handle_z(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint8_t *src = (uint8_t*)ctx->Rax;
-    int i;
-
-    print_regs(ExceptionInfo);
-    printf("z: ");
-    for(i=0;i<0x20;i++)
-        printf("%02x", src[i]);
-    puts("");
-}
-
-void
-handle_avg(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    // 58h
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint8_t *src = (uint8_t *)rsp[(0x58+0x10)/8];
-    uint64_t *dst_struct = (uint64_t *)rsp[(0x58+0x30)/8];
-    uint8_t *dst = (uint8_t *)dst_struct[0x10/8];
-    int i;
-
-    print_regs(ExceptionInfo);
-    printf("In: ");
-    for(i=0;i<0x200;i++)
-        printf("%02x", src[i]);
-    puts("");
-    printf("Out: ");
-    for(i=0;i<0x200;i++)
-        printf("%02x", dst[i]);
-    puts("");
-}
-
-void
-handle_scale_calibration_buffer_start(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *biometricDevice = *(uint64_t **)ctx->Rcx;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint64_t *calib_results;
-    uint8_t *src;
-    int i;
-
-    calib_results= biometricDevice + 0xd8/8;
-    src = (uint8_t *)calib_results[0x10/8];
-    if(src) {
-        printf("In: ");
-        for(i=0;i<0x200;i++)
-            printf("%02x", src[i]);
-        puts("");
-    }
-}
-
-void
-handle_scale_calibration_buffer_end(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *biometricDevice;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint64_t *calib_results, *calib_info;
-    uint8_t *src, *dst;
-    int i;
-
-    rsp += 0xc8/8;
-    printf("arg_28=%d\n", (uint16_t)rsp[0x30/8]);
-    printf("arg_8=%d\n", (uint16_t)rsp[0x10/8]);
-    printf("arg_10=%d\n", (uint16_t)rsp[0x18/8]);
-
-    biometricDevice = (uint64_t *)rsp[8/8];
-    if(biometricDevice) {
-        biometricDevice = (uint64_t *)*biometricDevice;
-        calib_results= biometricDevice + 0xd8/8;
-        src = (uint8_t *)calib_results[0x10/8];
-        if(src) {
-            printf("In: ");
-            for(i=0;i<0x200;i++)
-                printf("%02x", src[i]);
-            puts("");
-        }
-
-        calib_info = (uint64_t *)biometricDevice[0x288/8];
-        dst = (uint8_t *)calib_info[0x80/8];
-        printf("Out: ");
-        for(i=0;i<0x200;i++)
-            printf("%02x", dst[i]);
-        puts("");
-    }
-}
-
-void
-handle_sub_180067360(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *biometricDevice;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    uint64_t *calib_results, *calib_info;
-    uint8_t *src, *dst;
-    int i;
-
-    print_regs(ExceptionInfo);
-    rsp += 0x58/8;
-    printf("arg_0=%016llx\n", rsp[0x8/8]);
-    printf("arg_8=%016llx\n", rsp[0x10/8]);
-    printf("arg_10=%016llx\n", rsp[0x18/8]);
-    printf("arg_18=%016llxd\n", rsp[0x20/8]);
-
-    biometricDevice = (uint64_t *)rsp[8/8];
-    if(biometricDevice) {
-        biometricDevice = (uint64_t *)*biometricDevice;
-        if(!biometricDevice)
-            puts("biometricDevice is null");
-        calib_results= biometricDevice + 0xd8/8;
-        src = (uint8_t *)calib_results[0x10/8];
-        if(src) {
-            printf("Avg: ");
-            for(i=0;i<0x200;i++)
-                printf("%02x", src[i]);
-            puts("");
-        }
-
-        calib_info = (uint64_t *)biometricDevice[0x288/8];
-        if(calib_info) {
-            dst = (uint8_t *)calib_info[0x80/8];
-            if(dst) {
-                printf("Line Update Info > calibration blob: ");
-                for(i=0;i<0x200;i++)
-                    printf("%02x", dst[i]);
-                puts("");
-            }
-        }
-    }
-}
-
-void
-handle_hack_timeslot_table_for_regwrite_8000203c(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t **rcx = (uint64_t **)ctx->Rcx;
-
-    print_biometric_device(*rcx);
-}
-
-void
-print_axbuf(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint8_t *rax= (uint8_t *)ctx->Rax;
-    int i;
-
-    printf("rax: ");
-    for(i=0;i<0x20;i++)
-        printf("%02x", rax[i]);
-    puts("");
-}
-
-void
-print_cxbuf(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint8_t *rcx= (uint8_t *)ctx->Rcx;
-    int i;
-
-    print_regs(ExceptionInfo);
-    printf("rcx: ");
-    for(i=0;i<0x400;i++)
-        printf("%02x", rcx[i]);
-    puts("");
-}
-
-
-uint8_t *tout;
-uint32_t *tsize;
-
-void
-handle_export_in(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    tout = (uint8_t *)ctx->R8;
-    tsize = (uint32_t *)ctx->R9;
-
-    print_regs(ExceptionInfo);
-}
-
-
-void
-handle_export_out(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    int i;
-
-    if(!tout || !tsize)
-        return;
-
-    print_regs(ExceptionInfo);
-    printf("tout: ");
-    for(i=0;i<*tsize;i++)
-        printf("%02x", tout[i]);
-    puts("");
-}
-
-
-void
-handle_new_biodev(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-
-    print_regs(ExceptionInfo);
-    ctx->Dr0 = ctx->Rax+0x128; // bytes per line
-    ctx->Dr7 = (1 << 0) | (1 << 16) | (3 << 18);
-    printf("hw breakpoint set to %016llx\n", ctx->Dr0);
-}
-
-void
-handle_lookup_capture_blob(_EXCEPTION_POINTERS *ExceptionInfo)
-{
-    PCONTEXT ctx = ExceptionInfo->ContextRecord;
-    uint64_t *rsp = (uint64_t *)ctx->Rsp;
-    int i;
-
-    print_regs(ExceptionInfo);
-    rsp += 0x98/8;
-    for(i=0;i<10;i++) {
-        printf("arg_%x=%016llx\n", i*8, rsp[i+1]);
-    }
-}
-
-
-struct breakpoint breakpoints_0097[] = {
-    { "blah", (unsigned char *)blah, handle_blah },
-    { NULL, (unsigned char *)0x1800409B0, handle_trace },
-    { "handle_reset_calib_data_and_calibrate", (unsigned char *)0x18005FD40, handle_reset_calib_data_and_calibrate },
-    { "handle_calibrate_iteration", (unsigned char *)0x000000018006DF20, handle_calibrate_iteration },
-    { NULL, (unsigned char *)0x000000018003E6F9, handle_memmove },
-    { "handle_line_update", (unsigned char *)0x000000018008F950, handle_line_update},
-    { "print_regs", (unsigned char *)0x000000018009D2D4, print_regs },
-    { "z", (unsigned char *)0x000000018008E326, handle_z },
-    { NULL,(unsigned char *)0x000000018003E623, handle_malloc },
-    { "handle_avg", (unsigned char *)0x0000000180093FC8, handle_avg },
-    { "handle_scale_calibration_buffer_start", (unsigned char *)0x0000000180071AC0, handle_scale_calibration_buffer_start }, // scale_calibration_buffer
-    { "handle_scale_calibration_buffer_end", (unsigned char *)0x00000001800723F9, handle_scale_calibration_buffer_end }, // scale_calibration_buffer
-    { "scale_calibration_buffer", (unsigned char *)0x00000001800746B0, print_regs }, // subfunction of scale_calibration_buffer
-    { "handle_sub_180067360_start", (unsigned char *)0x0000000180067377, handle_sub_180067360 }, // called from scale_calibration_buffer 3 times
-    { "handle_sub_180067360_end", (unsigned char *)0x0000000180067597, handle_sub_180067360 }, // called from scale_calibration_buffer 3 times
-    { "hack_timeslot_table_for_regwrite_8000203c", (unsigned char *)0x0000000180087540, handle_hack_timeslot_table_for_regwrite_8000203c},
-    { "maybe set sensor type", (unsigned char *)0x0000000180066AAE, print_regs },
-    { "00000001800666B0 start", (unsigned char *)0x00000001800666B0, handle_x }, // sets the sensor type from arg0+0x10
-    { "00000001800666B0 end", (unsigned char *)0x0000000180066AC2, handle_x_end }, // sets the sensor type from arg0+0x10
-    { "bytes per line", (unsigned char *)0x000000018007F94F, print_regs },
-    { "bytes per line 2", (unsigned char *)0x000000018007F93A, print_axbuf },
-    { "new BiometricDevice, after memset", (unsigned char *)0x000000018007EE83, handle_new_biodev },
-    { "lookup capture blob", (unsigned char *)0x0000000180094B8A, handle_lookup_capture_blob },
-    //{ "avg, no overscan", (unsigned char *)0x0000000180093EB7, handle_avg_overscan },
-    { 0 }
-};
-
-struct breakpoint breakpoints[] = {
-    { "CeivMode::IdentifyUserStorageOnFlash", (unsigned char *)0x0000000180017531, print_regs },
-    /*
-    { "create_MVWT", (unsigned char *)0x00000001800D7886, print_cxbuf },
-    { "00000001800E1330", (unsigned char *)0x00000001800E1330, print_cxbuf },
-    { "00000001800F5B73", (unsigned char *)0x00000001800F5B73, print_regs },
-    { "00000001800FA054", (unsigned char *)0x00000001800FA054, print_regs },
-    { "00000001800F71A2", (unsigned char *)0x00000001800F71A2, print_regs },
-    */
-    { "00000001800D8C24", (unsigned char *)0x00000001800D8C24, handle_export_in },
-    { "00000001800D8C34", (unsigned char *)0x00000001800D8C34, handle_export_out },
-};
-
-void
 nop()
 {
 }
@@ -2406,37 +1918,38 @@ nop()
 void
 usage()
 {
-    puts("Usage: wine a.exe <nop|identify|enroll>");
+    puts("Usage: wine a.exe [nop|identify|enroll|delete]");
 }
 
 
 int
 main(int argc, char *argv[])
 {
-    char *br = getenv("SANDBOX_BREAKPOINTS");
-    void (*what)();
+    void (*what)() = NULL;
     IClassFactory *fact = 0;
 
-#if 0
-    if(argc != 2) {
+    if(argc == 2) {
+        if(strcasecmp(argv[1], "identify") == 0) {
+            what = identify;
+        }
+        else if(strcasecmp(argv[1], "enroll") == 0) {
+            what = enroll;
+        }
+        else if(strcasecmp(argv[1], "delete") == 0) {
+            what = deleteRecord;
+        }
+        else if(strcasecmp(argv[1], "nop") == 0) {
+            what = nop;
+        }
+        else {
+            usage();
+            return 3;
+        }
+    }
+    else if(argc > 2) {
         usage();
         return 3;
     }
-
-    if(strcasecmp(argv[1], "identify") == 0) {
-        what = identify;
-    }
-    else if(strcasecmp(argv[1], "enroll") == 0) {
-        what = enroll;
-    }
-    else if(strcasecmp(argv[1], "nop") == 0) {
-        what = nop;
-    }
-    else {
-        usage();
-        return 3;
-    }
-#endif
 
     HMODULE pDll = LoadLibrary("synawudfbiousb.dll");
     if(!pDll) {
@@ -2453,8 +1966,6 @@ main(int argc, char *argv[])
     LPVOID dibr = 0;
     proc(GUID_DEVINTERFACE_BIOMETRIC_READER, IID_IUnknown, (LPVOID *)&dibr);
     printf("GUID_DEVINTERFACE_BIOMETRIC_READER=%p\n", dibr);
-    //Sleep(5000);
-    //DllGetClassObject(SYNA_CLSID, IID_IUnknown, (LPVOID *)&fact);
     IDriverEntry *inst;
     printf("about to create instance fact = %p\r\n", fact);
     if(!fact) {
@@ -2462,18 +1973,6 @@ main(int argc, char *argv[])
         return 3;
     }
     fact->CreateInstance(NULL, IID_IDriverEntry, (LPVOID *)&inst);
-
-/*
-    unsigned char *trace_flags = (unsigned char *)0x0000000180233E20;
-    trace_flags[1]=0x7f;
-    trace_flags[4]=0x7f;
-    printf("*0000000180233E20: %p\n", *(PVOID*)0x0000000180233E20);
-    //return 1;
-    unsigned char *trace_flags = (unsigned char *)0x000000180240820;
-    trace_flags[1]=0x7f;
-    trace_flags[4]=0x7f;
-    printf("*0000000180240820: %p\n", *(PVOID*)0x0000000180240820);
-*/
 
     HRESULT rc;
 
@@ -2485,15 +1984,6 @@ main(int argc, char *argv[])
         return 0;
     }
     Sleep(100);
-
-    // Driver loaded, instument the code
-    if(br && strcmp(br, "1") == 0) {
-        set_bps(breakpoints);
-
-        // Test breakpoints
-        blah();
-        blah();
-    }
 
     MyDevInit *devinit = new MyDevInit();
     printf("about to add device %p\r\n", devinit);
@@ -2523,34 +2013,19 @@ main(int argc, char *argv[])
         return 0;
     }
 
-#if 0
-    printf("about to release hw\r\n");
-    rc = myDevice->pnphwcb->OnReleaseHardware(myDevice);
-    printf("OnReleaseHardware rc = %lx\r\n", rc);
-
-    if(rc < 0) {
-        return 0;
-    }
-#endif
-
     puts("All done, sleeping");
     while(!goIdle) {
         Sleep(200);
     }
 
-//    reset();
-
     setMode(2); // WINBIO_SENSOR_ADVANCED_MODE
 
-    //what();
-    enroll();
-    
-    printf("======================================================\r\n");
-    printf("Sleeping 10 secons....\r\n");
-    printf("======================================================\r\n");
-    Sleep(10000);
-
-    identify();
+    if(what) {
+        what();
+    } else {
+        enroll();
+        identify();
+    }
 
     printf("about to de-init\r\n");
     inst->OnDeinitialize(aDriver);

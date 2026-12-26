@@ -3,47 +3,32 @@
 # Enrollment utility for Synaptics 06cb:0081 Match-on-Chip sensor
 # Supports multi-user isolation with per-user identity tagging and multi-finger slots
 
-import atexit
-import json
 import os
 import pwd
 import re
-import signal
-import subprocess
 import sys
 import time
 
-
-def _load_common():
-    script_path = os.path.abspath(__file__)
-    if script_path.startswith("/usr/local/bin/") or script_path.startswith("/usr/bin/"):
-        search_dirs = ["/opt/synaptics-bio"]
-    else:
-        repo_lib = os.path.join(os.path.dirname(os.path.dirname(script_path)), "lib")
-        search_dirs = [repo_lib, "/opt/synaptics-bio"]
-    for d in search_dirs:
-        if os.path.isdir(d) and d not in sys.path:
-            sys.path.insert(0, d)
-
-
-_load_common()
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+for _d in (
+    ["/opt/synaptics-bio"]
+    if _SCRIPT_DIR.startswith("/usr/")
+    else [os.path.join(os.path.dirname(_SCRIPT_DIR), "lib"), "/opt/synaptics-bio"]
+):
+    if os.path.isfile(os.path.join(_d, "synaptics_bio_common.py")):
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+        break
 
 import synaptics_bio_common as bio  # noqa: E402
 
 
 def get_next_finger_id(opt_dir, target_user):
-    cfg_file = os.path.join(opt_dir, "identities.json")
-    if os.path.exists(cfg_file):
-        try:
-            with open(cfg_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            meta = data.get("_metadata", {}).get(target_user, {})
-            enrolled = meta.get("enrolled_fingers", [])
-            for fid in range(1, 11):
-                if fid not in enrolled:
-                    return fid
-        except Exception:
-            pass
+    data = bio.load_identities(opt_dir)
+    enrolled = data.get("_metadata", {}).get(target_user, {}).get("enrolled_fingers", [])
+    for fid in range(1, 11):
+        if fid not in enrolled:
+            return fid
     return 1
 
 
@@ -55,6 +40,15 @@ def print_usage():
     print("  sudo synaptics-bio-enroll")
     print("  sudo synaptics-bio-enroll kate 1")
     print("  sudo synaptics-bio-enroll kate 2")
+
+
+def _describe_uid_owner(uid):
+    if uid is None:
+        return "an existing profile"
+    try:
+        return f"'{pwd.getpwuid(uid).pw_name}' (UID {uid})"
+    except KeyError:
+        return f"UID {uid}"
 
 
 def main():
@@ -72,8 +66,7 @@ def main():
         print("Error: /opt/synaptics-bio directory not found.", file=sys.stderr)
         sys.exit(1)
 
-    # Parse CLI arguments strictly
-    target_user = None
+    explicit_user = None
     finger_id = None
     for arg in args:
         if arg.startswith("-"):
@@ -86,32 +79,18 @@ def main():
                 print(f"Error: Finger slot must be between 1 and 10 (got '{arg}').", file=sys.stderr)
                 sys.exit(1)
             finger_id = val
-        elif target_user is None:
-            target_user = arg
+        elif explicit_user is None:
+            explicit_user = arg
         else:
             print(f"Error: Unexpected argument '{arg}'.", file=sys.stderr)
             print_usage()
             sys.exit(1)
 
-    if not target_user:
-        target_user = os.environ.get("SUDO_USER") or os.environ.get("USER")
-    if not target_user:
-        try:
-            target_user = pwd.getpwuid(os.getuid()).pw_name
-        except Exception:
-            target_user = None
-
-    if not target_user or target_user == "root":
-        print("Error: Target user could not be determined. Please specify a username:", file=sys.stderr)
-        print("  sudo synaptics-bio-enroll <username> [slot 1-10]", file=sys.stderr)
-        sys.exit(1)
-
     try:
-        user_info = pwd.getpwnam(target_user)
-        target_uid = user_info.pw_uid
-    except KeyError:
-        print(f"Error: User '{target_user}' does not exist on this system.", file=sys.stderr)
-        print(f"Please create the user account first (e.g. sudo useradd {target_user}).", file=sys.stderr)
+        target_user = bio.resolve_target_user(explicit_user, allow_root=False)
+        target_user, target_uid = bio.lookup_user_account(target_user)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
     if finger_id is None:
@@ -122,54 +101,10 @@ def main():
         print(f"Error: {base_enroll_exe} not found.", file=sys.stderr)
         sys.exit(1)
 
-    # Acquire hardware mutex lock
-    lock_fd = bio.acquire_hardware_lock(mode="interactive", timeout=3.5)
-    if not lock_fd:
+    session = bio.SensorSession("enroll", mode="interactive", lock_timeout=3.5, uid=0)
+    if not session.acquire():
         print("Error: Another biometric process is currently accessing the sensor. Please wait and try again.", file=sys.stderr)
         sys.exit(1)
-
-    pid = os.getpid()
-    container_name = f"synaptics-bio-enroll-{pid}"
-    patched_exe_name = f"enroll-{target_uid}-{pid}.exe"
-    patched_exe_path = os.path.join(opt_dir, patched_exe_name)
-    clean_env = bio.get_clean_env(0)
-    container_state = {"needs_rm": False}
-
-    def cleanup():
-        if container_state["needs_rm"]:
-            try:
-                subprocess.run(
-                    ["podman", "rm", "-f", container_name],
-                    env=clean_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3,
-                )
-            except Exception:
-                pass
-            container_state["needs_rm"] = False
-        if os.path.exists(patched_exe_path):
-            try:
-                os.remove(patched_exe_path)
-            except Exception:
-                pass
-        bio.release_hardware_lock(lock_fd)
-
-    atexit.register(cleanup)
-
-    def sig_handler(signum, frame):
-        sys.exit(1)
-
-    signal.signal(signal.SIGTERM, sig_handler)
-    signal.signal(signal.SIGINT, sig_handler)
-    try:
-        signal.signal(signal.SIGHUP, sig_handler)
-    except Exception:
-        pass
-
-    log_file = "/var/log/synaptics-bio-enroll.log"
-    if not os.access(os.path.dirname(log_file), os.W_OK, effective_ids=True):
-        log_file = os.path.join(bio.RUN_BIO_DIR, "enroll.log")
 
     print("==========================================================")
     print("   Synaptics Fingerprint Sensor Enrollment")
@@ -180,97 +115,64 @@ def main():
     print("Instructions:")
     print("1. When prompted, place your finger centered on the sensor.")
     print("2. When accepted, lift your finger and touch again.")
-    print("3. Repeat touches (approx. 8-10 times) until complete.")
+    print("3. Repeat touches (approx. 6-8 times) until complete.")
     print("==========================================================")
     print("")
 
-    # 1. Clean up stale root-owned wine processes/containers
-    subprocess.run(["pkill", "-u", "0", "-x", "identify.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["pkill", "-u", "0", "-x", "enroll.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["podman", "rm", "-f", container_name], env=clean_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    # 2. Disable USB autosuspend dynamically across sysfs
-    bio.ensure_usb_powered()
-
-    # 3. Reset USB device to ensure clean state
+    bio.kill_stale_sensor_procs(0, include_enroll=True)
     print("[Fingerprint] Initializing sensor hardware...", flush=True)
-    try:
-        subprocess.run(["usbreset", "06cb:0081"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-    except Exception:
-        pass
-    time.sleep(1.5)
-
-    # 4. Locate USB device node dynamically
-    dev_path = bio.get_usb_dev_path()
+    dev_path = bio.reset_usb_sensor()
     if not dev_path or not os.path.exists(dev_path):
         print("Error: Synaptics 06cb:0081 sensor not found on USB.", file=sys.stderr)
         sys.exit(1)
 
-    # 5. Validate and patch enrollment binary with unique RID and SubFactor
+    patched_exe_path = session.register_temp_file(
+        bio.create_runtime_exe_path("enroll", target_uid, session.pid)
+    )
     try:
         bio.patch_enroll_binary(base_enroll_exe, patched_exe_path, target_user, target_uid, finger_id)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    image = bio.find_container_image(clean_env)
-
-    cmd = [
-        "podman", "run", "--rm",
-        "--init",
-        "--name", container_name,
-        "--net=none",
-        "--cap-drop=ALL",
-        "--security-opt", "label=disable",
-        "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
-        "--device", dev_path,
-        "-e", "HOME=/tmp",
-        "-e", "WINEPREFIX=/tmp/.wine",
-        "-e", "WINEPATH=/usr/lib/gcc/x86_64-w64-mingw32/10-win32;/usr/x86_64-w64-mingw32/lib",
-        "-e", "WINEDEBUG=fixme-all,err-all,trace+winusb",
-        "-w", opt_dir,
-        "-e", "USB_SCRIPT=/tmp/usb-trace.txt",
-        "-v", f"{opt_dir}:{opt_dir}",
-        image,
-        "sh", "-c",
-        'mkdir -p /tmp/.wine/drive_c && cp "$1/usb.txt" /tmp/.wine/drive_c/usb.txt && exec wine64 "./$2" enroll',
-        "_", opt_dir, patched_exe_name,
-    ]
-
-    proc = None
-    accepted_samples = 0
-    total_samples = 6
-    saw_commit_ioctl = False
-    commit_complete_ok = False
-    commit_got_reply = False
-
-    bio.secure_append_log(
-        log_file,
-        f"\n--- Enrollment started at {time.ctime()} (User: {target_user}, UID: {target_uid}, Finger: #{finger_id}) ---\n",
+    cmd = bio.build_podman_wine_cmd(
+        container_name=session.container_name,
+        dev_path=dev_path,
+        opt_dir=opt_dir,
+        exe_in_container=bio.CONTAINER_HARNESS_PATH,
+        uid=0,
+        winedebug="fixme-all,err-all",
+        extra_ro_binds=[(patched_exe_path, bio.CONTAINER_HARNESS_PATH)],
     )
 
-    try:
-        container_state["needs_rm"] = True
-        proc = subprocess.Popen(
-            cmd,
-            env=clean_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            bufsize=1,
+    accepted_samples = 0
+    total_samples = 6
+    saw_dup_check = False
+    duplicate_info = None
+    saw_commit_ioctl = False
+    commit_complete_ok = False
+    commit_error_hr = None
+    commit_got_reply = False
+
+    with bio.SessionLogger(bio.resolve_log_path("enroll", 0)) as logger:
+        logger.write(
+            f"\n--- Enrollment started at {time.ctime()} (User: {target_user}, UID: {target_uid}, Finger: #{finger_id}) ---\n"
         )
 
-        for line in proc.stdout:
-            bio.secure_append_log(log_file, line)
+        def _on_line(line):
+            nonlocal accepted_samples, total_samples, saw_dup_check, duplicate_info
+            nonlocal saw_commit_ioctl, commit_complete_ok, commit_error_hr, commit_got_reply
+
+            logger.write(line)
 
             if "about to IOCTL_BIOMETRIC_CAPTURE_DATA" in line:
                 prompt_num = min(accepted_samples + 1, total_samples)
-                print(f"[Fingerprint Enrollment] Touch sensor with finger to register (Sample #{prompt_num}/{total_samples})...", flush=True)
-
+                print(
+                    f"[Fingerprint Enrollment] Touch sensor with finger to register (Sample #{prompt_num}/{total_samples})...",
+                    flush=True,
+                )
             elif "SensorStatus 2" in line:
                 print("[Fingerprint Enrollment] Touch not detected or released too quickly. Please touch again.", flush=True)
-
             elif "Got back 0x2c bytes:" in line:
                 m = re.search(r"Got back 0x2c bytes:\s*([0-9a-fA-F]+)", line)
                 if m:
@@ -285,83 +187,87 @@ def main():
                         accepted_samples += 1
                         if accepted_samples >= total_samples and progress_pct < 100:
                             total_samples = accepted_samples + 1
-                        print(f"[Fingerprint Enrollment] Sample #{accepted_samples}/{total_samples} accepted ({progress_pct}%). Lift finger.", flush=True)
-
+                        print(
+                            f"[Fingerprint Enrollment] Sample #{accepted_samples}/{total_samples} accepted ({progress_pct}%). Lift finger.",
+                            flush=True,
+                        )
                     elif status_hex == "00000000":  # S_OK
                         accepted_samples = total_samples
                         print(f"[Fingerprint Enrollment] Sample #{total_samples}/{total_samples} accepted (100%). Lift finger.", flush=True)
-
                     elif status_hex == "08800980":  # WINBIO_E_BAD_CAPTURE
                         print("[Fingerprint Enrollment] Poor quality touch or bad capture. Please adjust finger and try again.", flush=True)
-
                     elif status_hex == "0a800980":  # WINBIO_E_DUPLICATE_SAMPLE
                         print("[Fingerprint Enrollment] Duplicate sample. Please shift finger angle slightly and try again.", flush=True)
-
                     else:
                         print(f"[Fingerprint Enrollment] Sample not accepted (status 0x{status_hex}). Please try again.", flush=True)
-
+            elif "about to Check For Duplicate" in line:
+                saw_dup_check = True
+            elif saw_dup_check and not saw_commit_ioctl and "Got back 0x50 bytes:" in line:
+                dup = bio.parse_duplicate_check_buffer(line)
+                if dup and dup["duplicate"]:
+                    duplicate_info = dup
             elif "about to Commit Enrollment" in line:
                 saw_commit_ioctl = True
                 print("\n[Fingerprint] All samples collected. Committing template to sensor...", flush=True)
-
-            elif saw_commit_ioctl and line.strip() == "Complete: 0":
-                commit_complete_ok = True
-
+            elif saw_commit_ioctl and line.strip().startswith("Complete:"):
+                if line.strip() == "Complete: 0":
+                    commit_complete_ok = True
+                else:
+                    commit_error_hr = line.strip()
             elif saw_commit_ioctl and "Got back 0x1 bytes:" in line:
                 commit_got_reply = True
 
-        proc.wait()
-
-    except KeyboardInterrupt:
-        print("\n[Fingerprint] Enrollment canceled by user.", flush=True)
-    except Exception as e:
-        print(f"\n[Fingerprint] Error during enrollment: {e}", file=sys.stderr)
-    finally:
-        clean_container_exit = False
-        if proc is not None:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1)
-                    except Exception:
-                        pass
-            elif proc.returncode == 0:
-                clean_container_exit = True
-        if container_state["needs_rm"] and not clean_container_exit:
-            subprocess.run(["podman", "rm", "-f", container_name], env=clean_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        container_state["needs_rm"] = False
-        if os.path.exists(patched_exe_path):
-            try:
-                os.remove(patched_exe_path)
-            except Exception:
-                pass
-        bio.ensure_calibration_permissions(opt_dir)
-
+        returncode = None
+        timed_out = False
         try:
-            subprocess.run(["usbreset", "06cb:0081"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-        except Exception:
-            pass
-
-    committed = saw_commit_ioctl and commit_complete_ok and commit_got_reply and (proc is not None and proc.returncode == 0)
-    if committed:
-        try:
-            bio.update_identities_file(opt_dir, target_user, finger_id)
+            returncode, timed_out = session.run_monitored(
+                cmd,
+                _on_line,
+                total_timeout=180.0,
+                idle_timeout=60.0,
+                cwd=opt_dir,
+            )
+        except KeyboardInterrupt:
+            print("\n[Fingerprint] Enrollment canceled by user.", flush=True)
         except Exception as e:
-            print(f"Warning: could not update identities.json: {e}", file=sys.stderr)
-        print("")
-        print("==========================================================")
-        print(f"Enrollment complete for user '{target_user}' (Finger #{finger_id})")
-        print("Biometric template committed to on-chip secure storage.")
-        print("You can verify immediately with:")
-        print("  sudo -k && sudo whoami")
-        print("==========================================================")
-        sys.exit(0)
-    else:
-        print("\n[Fingerprint] Enrollment was not completed.")
+            print(f"\n[Fingerprint] Error during enrollment: {e}", file=sys.stderr)
+        finally:
+            session.remove_temp_files()
+            bio.ensure_calibration_permissions(opt_dir)
+            bio.reset_usb_sensor(wait_ready=False)
+
+        if timed_out:
+            logger.write("Result: TIMEOUT\n")
+            print("\n[Fingerprint] Enrollment timed out due to inactivity.", file=sys.stderr)
+            sys.exit(1)
+
+        committed = saw_commit_ioctl and commit_complete_ok and commit_got_reply and (returncode == 0)
+        if committed:
+            try:
+                bio.update_identities_file(opt_dir, target_user, finger_id)
+            except Exception as e:
+                print(f"Warning: could not update identities.json: {e}", file=sys.stderr)
+            logger.write("Result: SUCCESS\n")
+            print("")
+            print("==========================================================")
+            print(f"Enrollment complete for user '{target_user}' (Finger #{finger_id})")
+            print("Biometric template committed to on-chip secure storage.")
+            print("You can verify immediately with:")
+            print("  sudo -k && sudo whoami")
+            print("==========================================================")
+            sys.exit(0)
+
+        logger.write(f"Result: FAILED (dup={duplicate_info}, commit_err={commit_error_hr}, rc={returncode})\n")
+        if duplicate_info:
+            owner_desc = _describe_uid_owner(duplicate_info["rid"])
+            slot_desc = f", Finger Slot #{duplicate_info['slot']}" if duplicate_info["slot"] else ""
+            print(
+                f"\n[Fingerprint] Duplicate finger detected: this fingerprint is already enrolled on-chip for {owner_desc}{slot_desc}.",
+                file=sys.stderr,
+            )
+        elif commit_error_hr:
+            print(f"\n[Fingerprint] Sensor rejected template commit ({commit_error_hr}).", file=sys.stderr)
+        print("\n[Fingerprint] Enrollment was not completed.", file=sys.stderr)
         sys.exit(1)
 
 

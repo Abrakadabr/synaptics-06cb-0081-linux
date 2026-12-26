@@ -46,7 +46,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Download OEM driver if not already cached
+# 1. Download OEM driver
 DRIVER_PATH="${TMP_DIR}/${DRIVER_NAME}"
 echo "[1/4] Fetching official Lenovo driver package (${DRIVER_NAME})..."
 if command -v curl >/dev/null 2>&1; then
@@ -60,24 +60,13 @@ fi
 
 # 2. Extract Inno Setup archive
 echo "[2/4] Extracting driver files with innoextract..."
-EXTRACT_DIR="${TMP_DIR}/extracted"
-mkdir -p "${EXTRACT_DIR}"
-
-if command -v innoextract >/dev/null 2>&1; then
-    innoextract -q -d "${EXTRACT_DIR}" "${DRIVER_PATH}"
-elif command -v podman >/dev/null 2>&1; then
-    echo "Host innoextract not found. Running innoextract via Podman container..."
-    podman run --rm -v "${TMP_DIR}:/data:z" -w /data docker.io/library/debian:bookworm-slim sh -c \
-        "apt-get update -qq && apt-get install -y -qq innoextract >/dev/null && innoextract -q -d /data/extracted /data/${DRIVER_NAME}"
-elif command -v docker >/dev/null 2>&1; then
-    echo "Host innoextract not found. Running innoextract via Docker container..."
-    docker run --rm -v "${TMP_DIR}:/data" -w /data docker.io/library/debian:bookworm-slim sh -c \
-        "apt-get update -qq && apt-get install -y -qq innoextract >/dev/null && innoextract -q -d /data/extracted /data/${DRIVER_NAME}"
-else
+if ! command -v innoextract >/dev/null 2>&1; then
     echo "Error: 'innoextract' is required to unpack the Windows installer." >&2
-    echo "Please install it with: sudo dnf install -y innoextract  (or sudo apt install innoextract)" >&2
     exit 1
 fi
+EXTRACT_DIR="${TMP_DIR}/extracted"
+mkdir -p "${EXTRACT_DIR}"
+innoextract -q -d "${EXTRACT_DIR}" "${DRIVER_PATH}"
 
 SOURCE_DIR="${EXTRACT_DIR}/app/Source"
 if [ ! -f "${SOURCE_DIR}/synaWudfBioUsb.dll" ] || [ ! -f "${SOURCE_DIR}/synaAdvAdapter.dll" ]; then
@@ -111,7 +100,6 @@ if [ "${ACTUAL_ADAPTER_SHA256}" != "${EXPECTED_ADAPTER_SHA256}" ]; then
 fi
 
 cp -p "${SOURCE_DIR}/synaAdvAdapter.dll" "${TARGET_DIR}/synaAdvAdapter.dll"
-cp -p "${SOURCE_DIR}/synaWudfBioUsb.dll" "${TARGET_DIR}/synawudfbiousb.dll.lenovo_orig"
 cp -p "${SOURCE_DIR}/synaWudfBioUsb.dll" "${TARGET_DIR}/synawudfbiousb.dll"
 
 # 4. Apply Wine UMDF null-dereference crash patch

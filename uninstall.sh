@@ -11,79 +11,72 @@ if [ "${EUID}" -ne 0 ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OPT_DIR="/opt/synaptics-bio"
+
+restore_pam_file() {
+    local pam_file="$1"
+    local created_marker="$2"
+    local usr_fallback="${3:-}"
+    local replace_whole="${4:-0}"
+
+    if [ ! -f "${pam_file}" ]; then
+        return
+    fi
+
+    if [ -f "${pam_file}.orig-bio" ]; then
+        mv "${pam_file}.orig-bio" "${pam_file}"
+        echo "Restored ${pam_file} from original backup."
+    elif [ -f "${created_marker}" ]; then
+        if [ -z "${usr_fallback}" ] || [ -f "${usr_fallback}" ]; then
+            rm -f "${pam_file}"
+            echo "Removed installer-created ${pam_file}."
+        fi
+    elif [ "${replace_whole}" -eq 1 ] && [ -n "${usr_fallback}" ] && [ -f "${usr_fallback}" ]; then
+        cp -p "${usr_fallback}" "${pam_file}"
+        echo "Restored ${pam_file} from ${usr_fallback}."
+    else
+        sed -i '/synaptics-bio-auth/d' "${pam_file}"
+        echo "Removed synaptics-bio-auth rule from ${pam_file}."
+    fi
+}
 
 echo "=========================================================="
 echo "   Uninstalling Synaptics 06cb:0081 Biometric Support"
 echo "=========================================================="
 
-# 1. Restore PAM sudo
-PAM_SUDO="/etc/pam.d/sudo"
-if [ -f "${PAM_SUDO}" ]; then
-    if [ -f "${PAM_SUDO}.orig-bio" ]; then
-        mv "${PAM_SUDO}.orig-bio" "${PAM_SUDO}"
-        echo "Restored ${PAM_SUDO} from original backup."
-    elif [ -f "/opt/synaptics-bio/.created-pam-sudo" ] && [ -f "/usr/lib/pam.d/sudo" ]; then
-        rm -f "${PAM_SUDO}"
-        echo "Removed installer-created ${PAM_SUDO} (restoring /usr/lib/pam.d/sudo)."
-    else
-        sed -i '/synaptics-bio-auth/d' "${PAM_SUDO}"
-        echo "Removed synaptics-bio-auth rule from ${PAM_SUDO}."
-    fi
-fi
+# 1. Restore PAM stacks (sudo, kde-fingerprint, polkit-1)
+restore_pam_file "/etc/pam.d/sudo" "${OPT_DIR}/.created-pam-sudo" "/usr/lib/pam.d/sudo" 0
+restore_pam_file "/etc/pam.d/kde-fingerprint" "${OPT_DIR}/.created-pam-kde-fp" "/usr/lib/pam.d/kde-fingerprint" 1
+restore_pam_file "/etc/pam.d/polkit-1" "${OPT_DIR}/.created-pam-polkit" "" 0
 
-# 2. Restore PAM KDE Fingerprint
-PAM_KDE_FP="/etc/pam.d/kde-fingerprint"
-if [ -f "${PAM_KDE_FP}" ]; then
-    if [ -f "${PAM_KDE_FP}.orig-bio" ]; then
-        mv "${PAM_KDE_FP}.orig-bio" "${PAM_KDE_FP}"
-        echo "Restored ${PAM_KDE_FP} from original backup."
-    elif [ -f "/opt/synaptics-bio/.created-pam-kde-fp" ] && [ -f "/usr/lib/pam.d/kde-fingerprint" ]; then
-        rm -f "${PAM_KDE_FP}"
-        echo "Removed installer-created ${PAM_KDE_FP} (restoring /usr/lib/pam.d/kde-fingerprint)."
-    else
-        sed -i '/synaptics-bio-auth/d' "${PAM_KDE_FP}"
-        echo "Removed synaptics-bio-auth rule from ${PAM_KDE_FP}."
-    fi
-fi
-
-# 3. Restore / Remove PAM Polkit-1
-PAM_POLKIT="/etc/pam.d/polkit-1"
-if [ -f "${PAM_POLKIT}" ]; then
-    if [ -f "${PAM_POLKIT}.orig-bio" ]; then
-        mv "${PAM_POLKIT}.orig-bio" "${PAM_POLKIT}"
-        echo "Restored ${PAM_POLKIT} from original backup."
-    elif [ -f "/opt/synaptics-bio/.created-pam-polkit" ]; then
-        rm -f "${PAM_POLKIT}"
-        echo "Removed installer-created ${PAM_POLKIT}."
-    else
-        sed -i '/synaptics-bio-auth/d' "${PAM_POLKIT}"
-        echo "Removed synaptics-bio-auth rule from ${PAM_POLKIT}."
-    fi
-fi
-
-# 4. Remove Udev Rule
+# 2. Remove Udev Rule (scoped trigger for 06cb:0081 only)
 if [ -f "/etc/udev/rules.d/70-synaptics-bio.rules" ]; then
     rm -f "/etc/udev/rules.d/70-synaptics-bio.rules"
     udevadm control --reload-rules 2>/dev/null || true
-    udevadm trigger 2>/dev/null || true
+    udevadm trigger --action=change --subsystem-match=usb --attr-match=idVendor=06cb --attr-match=idProduct=0081 2>/dev/null || true
     echo "Removed /etc/udev/rules.d/70-synaptics-bio.rules."
 fi
 
-# 5. Remove Dedicated Synaptics Static Image Store
-if [ -d "/usr/share/synaptics-bio" ]; then
-    rm -rf "/usr/share/synaptics-bio"
-    echo "Removed /usr/share/synaptics-bio."
-fi
-if [ -d "/var/lib/synaptics-bio" ]; then
-    rm -rf "/var/lib/synaptics-bio"
-    echo "Removed /var/lib/synaptics-bio."
-fi
-
-# 6. Remove CLI wrappers, sleep hook, systemd watcher, tmpfiles config, and locks
+# 3. Stop systemd watcher and restore KDE lockscreen QML before removing CLI tools
 systemctl disable --now synaptics-bio-lockscreen.path synaptics-bio-lockscreen.service 2>/dev/null || true
 rm -f /etc/systemd/system/synaptics-bio-lockscreen.path
 rm -f /etc/systemd/system/synaptics-bio-lockscreen.service
 systemctl daemon-reload 2>/dev/null || true
+
+LOCKSCREEN_QML="/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen/LockScreenUi.qml"
+if [ -f "${LOCKSCREEN_QML}" ]; then
+    if [ -x /usr/local/bin/synaptics-bio-patch-lockscreen ]; then
+        /usr/local/bin/synaptics-bio-patch-lockscreen --revert "${LOCKSCREEN_QML}" 2>/dev/null || true
+    elif [ -f "${SCRIPT_DIR}/scripts/patch-lockscreen.py" ]; then
+        python3 "${SCRIPT_DIR}/scripts/patch-lockscreen.py" --revert "${LOCKSCREEN_QML}" 2>/dev/null || true
+    fi
+    if [ -f "${LOCKSCREEN_QML}.orig-bio" ]; then
+        mv "${LOCKSCREEN_QML}.orig-bio" "${LOCKSCREEN_QML}"
+        echo "Restored ${LOCKSCREEN_QML} from backup."
+    fi
+fi
+
+# 4. Remove CLI tools, sleep hooks, tmpfiles configuration, logs, and runtime state
 rm -f /usr/local/bin/synaptics-bio-auth
 rm -f /usr/local/bin/synaptics-bio-enroll
 rm -f /usr/local/bin/synaptics-bio-delete
@@ -91,22 +84,36 @@ rm -f /usr/local/bin/synaptics-bio-patch-lockscreen
 rm -f /etc/systemd/system-sleep/synaptics-bio-sleep
 rm -f /usr/lib/systemd/system-sleep/synaptics-bio-sleep
 rm -f /etc/tmpfiles.d/synaptics-bio.conf
+rm -f /var/log/synaptics-bio-auth.log /var/log/synaptics-bio-enroll.log /var/log/synaptics-bio-delete.log
 rm -rf /run/synaptics-bio
-echo "Removed CLI tools, sleep hooks, systemd units, and tmpfiles configuration."
+echo "Removed CLI tools, sleep hooks, systemd units, logs, and tmpfiles configuration."
 
-# Restore KDE lockscreen QML
-LOCKSCREEN_QML="/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen/LockScreenUi.qml"
-if [ -f "${LOCKSCREEN_QML}" ]; then
-    python3 "${SCRIPT_DIR}/scripts/patch-lockscreen.py" --revert "${LOCKSCREEN_QML}" 2>/dev/null || {
-        if [ -f "${LOCKSCREEN_QML}.orig-bio" ]; then
-            mv "${LOCKSCREEN_QML}.orig-bio" "${LOCKSCREEN_QML}"
-            echo "Restored ${LOCKSCREEN_QML} from backup."
+# 5. Remove system and per-user isolated container storage directories
+for sys_dir in /usr/share/synaptics-bio /var/lib/synaptics-bio; do
+    if [ -d "${sys_dir}" ]; then
+        rm -rf "${sys_dir}"
+        echo "Removed ${sys_dir}."
+    fi
+done
+
+while IFS=: read -r _ _ uid _ _ home_dir _; do
+    if [ "${uid}" -ge 1000 ] 2>/dev/null && [ "${uid}" -ne 65534 ]; then
+        user_store="${home_dir}/.local/share/synaptics-bio"
+        if [ -d "${user_store}" ] && [ ! -L "${user_store}" ]; then
+            rm -rf "${user_store}"
+            echo "Removed ${user_store}."
         fi
-    }
-fi
+        rm -rf "/run/user/${uid}/synaptics-bio-run" \
+               "/run/user/${uid}/synaptics-bio-graph" \
+               "/run/user/${uid}/synaptics-bio-staging" \
+               "/run/user/${uid}/synaptics-bio-storage-${uid}.conf" \
+               "/run/user/${uid}/synaptics-bio-auth.log" \
+               "/run/user/${uid}/synaptics-bio.lock" \
+               "/run/user/${uid}/synaptics-bio.meta" 2>/dev/null || true
+    fi
+done < <(getent passwd)
 
-# 7. Clean /opt/synaptics-bio
-OPT_DIR="/opt/synaptics-bio"
+# 6. Clean /opt/synaptics-bio while backing up calibration and enrolled mappings
 if [ -d "${OPT_DIR}" ]; then
     echo "Preserving enrolled database and calibration data in ${OPT_DIR}.backup..."
     mkdir -p "${OPT_DIR}.backup"

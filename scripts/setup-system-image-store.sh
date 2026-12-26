@@ -19,6 +19,7 @@ for arg in "$@"; do
             ;;
         -h|--help)
             echo "Usage: $0 [--force]"
+            echo "Environment: GHCR_IMAGE=<image[:tag]|image@sha256:digest> to pin a specific image digest."
             exit 0
             ;;
         *)
@@ -34,7 +35,7 @@ if [ ! -f "${ARCHIVE_PATH}" ]; then
     ARCHIVE_PATH="/opt/synaptics-bio/wine-validity.tar.zst"
 fi
 
-GHCR_IMAGE="ghcr.io/abrakadabr/synaptics-06cb-0081-linux:latest"
+GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/abrakadabr/synaptics-06cb-0081-linux:latest}"
 IMAGE_NAME="localhost/wine:validity"
 
 STATIC_STORE="/usr/share/synaptics-bio/containers-storage"
@@ -51,7 +52,7 @@ else
 fi
 echo ""
 
-# 1. Populate static store if image is missing (or --force requested)
+# 1. Populate static store if canonical image is missing (or --force requested)
 mkdir -p "${STATIC_STORE}" "${RUN_ROOT}"
 if [ "${FORCE}" -eq 1 ] || ! podman --root "${STATIC_STORE}" --runroot "${RUN_ROOT}" image exists "${IMAGE_NAME}" 2>/dev/null; then
     if [ -f "${ARCHIVE_PATH}" ]; then
@@ -67,7 +68,6 @@ if [ "${FORCE}" -eq 1 ] || ! podman --root "${STATIC_STORE}" --runroot "${RUN_RO
             podman --root "${STATIC_STORE}" --runroot "${RUN_ROOT}" tag "${GHCR_IMAGE}" "${IMAGE_NAME}"
         fi
     fi
-    podman --root "${STATIC_STORE}" --runroot "${RUN_ROOT}" tag "${IMAGE_NAME}" wine:validity 2>/dev/null || true
 else
     echo "[1/3] Wine runtime image (${IMAGE_NAME}) already present in ${STATIC_STORE}."
 fi
@@ -89,5 +89,5 @@ echo "Static System Image Store configured successfully!"
 echo "Verification:"
 echo "  - Store: ${STATIC_STORE} (read-only for non-root users)"
 echo "  - Isolated from global /etc/containers/storage.conf.d"
-echo "  - Rootless sessions can now reuse ${IMAGE_NAME}"
+echo "  - Canonical image tag: ${IMAGE_NAME}"
 echo "=========================================================="

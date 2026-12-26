@@ -18,12 +18,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Shell syntax check (bash -n)
-        run: |
-          bash -n install.sh uninstall.sh \
-            scripts/get-driver.sh \
-            scripts/synaptics-bio-sleep.sh \
-            scripts/setup-system-image-store.sh
+      - name: Install Ruff
+        run: python3 -m pip install --quiet ruff
 
       - name: ShellCheck
         run: |
@@ -32,8 +28,9 @@ jobs:
             scripts/synaptics-bio-sleep.sh \
             scripts/setup-system-image-store.sh
 
-      - name: Python syntax check
+      - name: Python lint and syntax check (Ruff + py_compile)
         run: |
+          ruff check lib bin scripts tests
           python3 -m py_compile \
             lib/synaptics_bio_common.py \
             bin/synaptics-bio-auth \

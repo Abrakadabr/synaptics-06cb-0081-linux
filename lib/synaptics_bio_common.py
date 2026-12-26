@@ -1,45 +1,59 @@
 #!/usr/bin/env python3
 """
-Shared utilities for Synaptics 06cb:0081 Linux biometric tools
-(synaptics-bio-auth, synaptics-bio-enroll, synaptics-bio-delete).
+Shared runtime, container orchestration, binary patching, and policy utilities
+for Synaptics 06cb:0081 Linux biometric tools (synaptics-bio-{auth,enroll,delete}).
 """
 
+import atexit
 import fcntl
 import glob
 import json
 import os
 import pwd
 import re
+import select
 import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import time
 
+OPT_DIR_DEFAULT = "/opt/synaptics-bio"
 RUN_BIO_DIR = "/run/synaptics-bio"
 STATIC_STORE_DIR = "/usr/share/synaptics-bio/containers-storage"
-IMAGE_CANDIDATES = [
-    "localhost/wine:validity",
-    "wine:validity",
-    "ghcr.io/abrakadabr/synaptics-06cb-0081-linux:latest",
-]
+CANONICAL_IMAGE = "localhost/wine:validity"
+USB_VID = "06cb"
+USB_PID = "0081"
+USB_VID_PID = f"{USB_VID}:{USB_PID}"
+MINGW_WINEPATH = "/usr/lib/gcc/x86_64-w64-mingw32/10-win32;/usr/x86_64-w64-mingw32/lib"
+CONTAINER_HARNESS_PATH = "/opt/synaptics-bio-harness.exe"
+
 IDENTITY_LABEL_RE = re.compile(r"^[a-zA-Z0-9_\-\.@]{1,32}$")
 MAX_WINBIO_RID = 0x7FFFFFFF
 
-# Expected original bytes in src/enroll.exe to prevent silent corruption if binary changes
-_ENROLL_EXPECTED_ORIG = {
-    0x1413: bytes.fromhex("ed040000"),
-    0x143A: bytes.fromhex("f6000000"),
-    0x1447: bytes.fromhex("0800000048ba556e69636f726e00"),
-    0x3EAA: bytes.fromhex("ffd0"),
-    0x3EBD: bytes.fromhex("9090"),
+# Expected original bytes in src/enroll.exe indexed by Virtual Memory Address (VMA).
+# Resolving via the PE .text section header allows identical patching across both
+# stripped (~117 KB) and unstripped (~1.06 MB) builds of enroll.exe.
+_PE_IMAGE_BASE = 0x400000
+_IDENTIFY_EXPECTED_VMA = {
+    0x40489E: bytes.fromhex("b9b80b0000488b058e9c0100ffd0"),
+    0x4048B8: bytes.fromhex("e802d8ffff"),
+    0x4048E1: bytes.fromhex("b910270000488b054b9c0100ffd0"),
 }
-_DELETE_EXPECTED_ORIG = {
-    0x2423: bytes.fromhex("ed040000"),
-    0x244A: bytes.fromhex("f6000000"),
-    0x3EAA: bytes.fromhex("ffd0"),
-    0x3EB8: bytes.fromhex("e802d8ffff"),
-    0x3EBD: bytes.fromhex("9090"),
+_ENROLL_EXPECTED_VMA = {
+    0x401E13: bytes.fromhex("ed040000"),
+    0x401E3A: bytes.fromhex("f6000000"),
+    0x401E47: bytes.fromhex("0800000048ba556e69636f726e00"),
+    0x4048AA: bytes.fromhex("ffd0"),
+    0x4048BD: bytes.fromhex("9090"),
+}
+_DELETE_EXPECTED_VMA = {
+    0x402E23: bytes.fromhex("ed040000"),
+    0x402E4A: bytes.fromhex("f6000000"),
+    0x4048AA: bytes.fromhex("ffd0"),
+    0x4048B8: bytes.fromhex("e802d8ffff"),
+    0x4048BD: bytes.fromhex("9090"),
 }
 
 
@@ -52,14 +66,72 @@ def truncate_utf8_label(text, max_bytes=7):
 
 
 def resolve_opt_dir(script_file):
-    """Locate /opt/synaptics-bio or fall back to a repo-local opt/ directory."""
-    opt_dir = "/opt/synaptics-bio"
-    if os.path.isdir(opt_dir):
-        return opt_dir
-    repo_opt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(script_file))), "opt")
+    """Locate /opt/synaptics-bio or fall back to a repo-local opt/ or src/ directory."""
+    if os.path.isdir(OPT_DIR_DEFAULT):
+        return OPT_DIR_DEFAULT
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(script_file)))
+    repo_opt = os.path.join(repo_root, "opt")
     if os.path.isdir(repo_opt):
         return repo_opt
     return None
+
+
+def load_identities(opt_dir):
+    """Load identities.json safely, returning an empty dict on missing or malformed input."""
+    cfg_file = os.path.join(opt_dir, "identities.json")
+    if not os.path.exists(cfg_file):
+        return {}
+    try:
+        with open(cfg_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_target_user(explicit_user=None, allow_root=False, use_pam_env=False):
+    """
+    Resolve target username consistently across CLI and PAM tools.
+    Raises ValueError with an actionable message if missing or if 'root' is disallowed.
+    """
+    if explicit_user == "root" and not allow_root:
+        raise ValueError(
+            "Direct hardware enrollment/deletion for 'root' is not supported. "
+            "Enroll a regular Linux user and authorize them under \"root\" in /opt/synaptics-bio/identities.json."
+        )
+
+    target_user = explicit_user
+    if not target_user and use_pam_env:
+        target_user = os.environ.get("PAM_USER")
+    if not target_user:
+        target_user = os.environ.get("SUDO_USER")
+    if not target_user:
+        target_user = os.environ.get("USER")
+    if not target_user:
+        try:
+            target_user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            target_user = None
+
+    if not target_user or (target_user == "root" and not allow_root):
+        raise ValueError("Target user could not be determined. Please specify a username explicitly.")
+
+    return target_user
+
+
+def lookup_user_account(target_user, allow_numeric_uid=False):
+    """Resolve target_user (or numeric UID when allowed) to (username, uid)."""
+    try:
+        info = pwd.getpwnam(target_user)
+        return info.pw_name, info.pw_uid
+    except KeyError:
+        if allow_numeric_uid and target_user.isdigit():
+            uid = int(target_user)
+            try:
+                return pwd.getpwuid(uid).pw_name, uid
+            except KeyError:
+                return target_user, uid
+        raise ValueError(f"User '{target_user}' does not exist on this system.")
 
 
 def ensure_isolated_storage_conf(uid, home_dir, static_store=STATIC_STORE_DIR, runtime_base=None):
@@ -104,10 +176,15 @@ def ensure_isolated_storage_conf(uid, home_dir, static_store=STATIC_STORE_DIR, r
         os.makedirs(graph_root, mode=0o700, exist_ok=True)
         os.makedirs(run_root, mode=0o700, exist_ok=True)
 
-        fuse_bin = shutil.which("fuse-overlayfs") or "/usr/bin/fuse-overlayfs"
+        # Rootless user namespaces cannot mount root-owned lowerdirs in additionalimagestores
+        # via native kernel overlayfs (unmapped host UID 0 fails symlink/xattr creation),
+        # so fuse-overlayfs is configured specifically for non-root callers while root uses
+        # fast native kernel overlayfs directly.
         overlay_section = ""
-        if os.path.isfile(fuse_bin):
-            overlay_section = f'\n[storage.options.overlay]\nmount_program = "{fuse_bin}"\n'
+        if uid != 0:
+            fuse_bin = shutil.which("fuse-overlayfs") or "/usr/bin/fuse-overlayfs"
+            if os.path.isfile(fuse_bin):
+                overlay_section = f'\n[storage.options.overlay]\nmount_program = "{fuse_bin}"\n'
 
         desired = (
             '[storage]\n'
@@ -167,14 +244,86 @@ def get_clean_env(uid=None):
     return clean_env
 
 
+def resolve_log_path(tool_name, uid=None):
+    """Resolve an appropriate secure log path for root or unprivileged session tools."""
+    if uid is None:
+        uid = os.geteuid()
+    if uid == 0:
+        log_file = f"/var/log/synaptics-bio-{tool_name}.log"
+        if not os.access(os.path.dirname(log_file), os.W_OK, effective_ids=True):
+            log_file = os.path.join(RUN_BIO_DIR, f"{tool_name}.log")
+        return log_file
+    user_run = f"/run/user/{uid}"
+    if os.path.isdir(user_run) and os.access(user_run, os.W_OK, effective_ids=True):
+        return os.path.join(user_run, f"synaptics-bio-{tool_name}.log")
+    return None
+
+
 def secure_append_log(log_file, msg):
-    """Append to log_file using O_NOFOLLOW and mode 0600 without a chmod TOCTOU window."""
+    """Append a single message to log_file using O_NOFOLLOW and mode 0600."""
+    if not log_file:
+        return
     try:
         fd = os.open(log_file, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as f:
             f.write(msg)
     except Exception:
         pass
+
+
+class SessionLogger:
+    """
+    Single-descriptor session logger with O_NOFOLLOW creation, 0600 permissions,
+    and automatic size-based rotation (eliminating per-line open/close syscalls).
+    """
+
+    def __init__(self, log_file, max_bytes=1024 * 1024, keep_lines=1000):
+        self.log_file = log_file
+        self._fh = None
+        if not log_file:
+            return
+        try:
+            if (
+                os.path.exists(log_file)
+                and not os.path.islink(log_file)
+                and os.path.getsize(log_file) > max_bytes
+            ):
+                rfd = os.open(log_file, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as f_prev:
+                    prev_lines = f_prev.readlines()
+                wfd = os.open(log_file, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(wfd, "w", encoding="utf-8") as f_rot:
+                    f_rot.writelines(prev_lines[-keep_lines:])
+        except Exception:
+            pass
+
+        try:
+            fd = os.open(log_file, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
+            self._fh = os.fdopen(fd, "a", encoding="utf-8", errors="replace", buffering=1)
+        except Exception:
+            self._fh = None
+
+    def write(self, msg):
+        if self._fh is not None:
+            try:
+                self._fh.write(msg)
+            except Exception:
+                pass
+
+    def close(self):
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
 
 
 def get_lock_paths():
@@ -260,7 +409,6 @@ def get_proc_ppid(pid):
         if rparen == -1:
             return None
         fields = stat_content[rparen + 2 :].split()
-        # fields[0] is state, fields[1] is ppid
         return int(fields[1])
     except Exception:
         return None
@@ -332,8 +480,6 @@ def _is_process_alive(pid, pidfd=None):
         _send_process_signal(pid, 0, pidfd=pidfd)
     except OSError:
         return False
-    # A zombie ('Z') or dead ('X') process has already closed all FDs (releasing flock)
-    # even if its parent has not called waitpid() yet.
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
             stat_content = f.read()
@@ -421,7 +567,6 @@ def acquire_hardware_lock(mode="interactive", timeout=3.5, lock_paths=None):
             if not holder_alive:
                 time.sleep(0.1)
             else:
-                # Derive UID from kernel /proc rather than untrusted world-writable meta file
                 actual_holder_uid = get_proc_euid(holder_pid)
                 should_preempt = False
                 if holder_mode == "lockscreen" and is_lockscreen_auth_process(holder_pid, actual_holder_uid):
@@ -431,7 +576,6 @@ def acquire_hardware_lock(mode="interactive", timeout=3.5, lock_paths=None):
                         should_preempt = True
 
                 if should_preempt:
-                    # Send SIGTERM first and allow up to 2.0s for the holder's own cleanup
                     try:
                         _send_process_signal(holder_pid, signal.SIGTERM, pidfd=pidfd)
                     except OSError:
@@ -457,12 +601,7 @@ def acquire_hardware_lock(mode="interactive", timeout=3.5, lock_paths=None):
                                 timeout=2,
                             )
                         if isinstance(actual_holder_uid, int):
-                            subprocess.run(
-                                ["pkill", "-u", str(actual_holder_uid), "-x", "identify.exe"],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                            )
-                    # Guarantee at least one immediate flock attempt after preempting the holder
+                            kill_stale_sensor_procs(actual_holder_uid)
                     post_preempt_retry = True
                     time.sleep(0.05)
                     continue
@@ -478,6 +617,25 @@ def acquire_hardware_lock(mode="interactive", timeout=3.5, lock_paths=None):
         if time.monotonic() - start_t >= timeout:
             return None
         time.sleep(0.1)
+
+
+def release_hardware_lock(lock_fd, lock_paths=None):
+    if lock_fd:
+        try:
+            _, meta_path = lock_paths if lock_paths is not None else get_lock_paths()
+            try:
+                mfd = os.open(meta_path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(mfd, "r", encoding="utf-8") as fm:
+                    raw_meta = fm.read().strip()
+                if raw_meta and json.loads(raw_meta).get("pid") == os.getpid():
+                    tfd = os.open(meta_path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+                    os.close(tfd)
+            except Exception:
+                pass
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            lock_fd.close()
+        except Exception:
+            pass
 
 
 def ensure_calibration_permissions(opt_dir):
@@ -503,78 +661,364 @@ def ensure_calibration_permissions(opt_dir):
             pass
 
 
-def release_hardware_lock(lock_fd, lock_paths=None):
-    if lock_fd:
-        try:
-            _, meta_path = lock_paths if lock_paths is not None else get_lock_paths()
-            try:
-                mfd = os.open(meta_path, os.O_RDONLY | os.O_NOFOLLOW)
-                with os.fdopen(mfd, "r", encoding="utf-8") as fm:
-                    raw_meta = fm.read().strip()
-                if raw_meta and json.loads(raw_meta).get("pid") == os.getpid():
-                    tfd = os.open(meta_path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
-                    os.close(tfd)
-            except Exception:
-                pass
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            lock_fd.close()
-        except Exception:
-            pass
-
-
-def ensure_usb_powered():
-    """Dynamically discover the 06cb:0081 USB device in sysfs and disable autosuspend."""
-    for p in glob.glob("/sys/bus/usb/devices/*"):
+def _find_sensor_sysfs_dirs(sysfs_glob="/sys/bus/usb/devices/*"):
+    """Yield sysfs device directories matching Synaptics 06cb:0081."""
+    for p in sorted(glob.glob(sysfs_glob)):
         try:
             with open(os.path.join(p, "idVendor"), encoding="utf-8") as fv, open(
                 os.path.join(p, "idProduct"), encoding="utf-8"
             ) as fp:
-                if fv.read().strip() == "06cb" and fp.read().strip() == "0081":
-                    ctrl = os.path.join(p, "power", "control")
-                    if os.path.exists(ctrl):
-                        with open(ctrl, "w", encoding="utf-8") as fc:
-                            fc.write("on\n")
-                    return
+                if fv.read().strip().lower() == USB_VID and fp.read().strip().lower() == USB_PID:
+                    yield p
+        except (OSError, IOError):
+            continue
+
+
+def ensure_usb_powered(sysfs_glob="/sys/bus/usb/devices/*"):
+    """Dynamically discover the 06cb:0081 USB device in sysfs and disable autosuspend."""
+    for p in _find_sensor_sysfs_dirs(sysfs_glob):
+        try:
+            ctrl = os.path.join(p, "power", "control")
+            if os.path.exists(ctrl):
+                with open(ctrl, "w", encoding="utf-8") as fc:
+                    fc.write("on\n")
+            return
         except (OSError, IOError):
             continue
 
 
 def get_usb_dev_path(sysfs_glob="/sys/bus/usb/devices/*"):
     """Locate the /dev/bus/usb/BBB/DDD node for 06cb:0081 directly via sysfs."""
-    for p in sorted(glob.glob(sysfs_glob)):
+    for p in _find_sensor_sysfs_dirs(sysfs_glob):
         try:
-            with open(os.path.join(p, "idVendor"), encoding="utf-8") as fv, open(
-                os.path.join(p, "idProduct"), encoding="utf-8"
-            ) as fp:
-                if fv.read().strip().lower() == "06cb" and fp.read().strip().lower() == "0081":
-                    with open(os.path.join(p, "busnum"), encoding="utf-8") as fb, open(
-                        os.path.join(p, "devnum"), encoding="utf-8"
-                    ) as fd:
-                        bus = int(fb.read().strip())
-                        dev = int(fd.read().strip())
-                        return f"/dev/bus/usb/{bus:03d}/{dev:03d}"
+            with open(os.path.join(p, "busnum"), encoding="utf-8") as fb, open(
+                os.path.join(p, "devnum"), encoding="utf-8"
+            ) as fd:
+                bus = int(fb.read().strip())
+                dev = int(fd.read().strip())
+                return f"/dev/bus/usb/{bus:03d}/{dev:03d}"
         except (OSError, IOError, ValueError):
             continue
     return None
 
 
-def find_container_image(clean_env, podman_base=None):
-    """Return the first available Wine container image tag."""
-    if podman_base is None:
-        podman_base = ["podman"]
-    for candidate in IMAGE_CANDIDATES:
+def kill_stale_sensor_procs(uid, include_enroll=False):
+    """Terminate any orphaned Wine harness executables owned by uid."""
+    names = ("identify.exe", "enroll.exe", "synaptics-bio-harness.exe") if include_enroll else ("identify.exe", "synaptics-bio-harness.exe")
+    for exe_name in names:
         try:
-            res = subprocess.run(
-                podman_base + ["image", "exists", candidate],
-                env=clean_env,
+            subprocess.run(
+                ["pkill", "-u", str(uid), "-x", exe_name],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            if res.returncode == 0:
-                return candidate
         except Exception:
             pass
-    return IMAGE_CANDIDATES[0]
+
+
+def reset_usb_sensor(wait_ready=True, timeout=2.5, settle_delay=0.35):
+    """
+    Reset 06cb:0081 via usbreset and poll sysfs for device node re-enumeration
+    rather than sleeping a fixed 1.5s unconditionally. Returns resolved dev_path or None.
+    """
+    ensure_usb_powered()
+    try:
+        subprocess.run(
+            ["usbreset", USB_VID_PID],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except Exception:
+        pass
+
+    if not wait_ready:
+        return None
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        dev_path = get_usb_dev_path()
+        if dev_path and os.path.exists(dev_path):
+            if settle_delay > 0:
+                time.sleep(settle_delay)
+            dev_path = get_usb_dev_path()
+            if dev_path and os.path.exists(dev_path):
+                return dev_path
+        time.sleep(0.1)
+    return get_usb_dev_path()
+
+
+def create_runtime_exe_path(prefix, target_uid, pid=None):
+    """
+    Return a private root/user-owned path outside /opt/synaptics-bio for temporary
+    patched harness binaries so /opt/synaptics-bio never needs container write access.
+    """
+    if pid is None:
+        pid = os.getpid()
+    uid = os.geteuid()
+    if uid == 0:
+        base_dir = os.path.join(RUN_BIO_DIR, "staging")
+    else:
+        user_run = f"/run/user/{uid}"
+        base_dir = os.path.join(user_run, "synaptics-bio-staging") if os.path.isdir(user_run) else None
+
+    if base_dir:
+        try:
+            if os.path.islink(base_dir):
+                os.unlink(base_dir)
+            os.makedirs(base_dir, mode=0o700, exist_ok=True)
+            os.chmod(base_dir, 0o700)
+            return os.path.join(base_dir, f"{prefix}-{target_uid}-{pid}.exe")
+        except OSError:
+            pass
+
+    fallback_dir = tempfile.mkdtemp(prefix="synaptics-bio-")
+    return os.path.join(fallback_dir, f"{prefix}-{target_uid}-{pid}.exe")
+
+
+def build_container_mounts(opt_dir, uid=None, extra_ro_binds=None):
+    """
+    Build container volume mounts protecting binaries, DLLs, and identities.json read-only.
+    Non-root callers or runs where CalibrationData.blob already exists always mount
+    opt_dir completely read-only.
+    """
+    if uid is None:
+        uid = os.geteuid()
+    cal_blob = os.path.join(opt_dir, "CalibrationData.blob")
+    if uid != 0 or os.path.isfile(cal_blob):
+        mounts = ["-v", f"{opt_dir}:{opt_dir}:ro"]
+    else:
+        mounts = ["-v", f"{opt_dir}:{opt_dir}"]
+        ro_files = (
+            "identities.json",
+            "identify.exe",
+            "enroll.exe",
+            "synawudfbiousb.dll",
+            "synaAdvAdapter.dll",
+            "synaptics_bio_common.py",
+        )
+        for fname in ro_files:
+            fpath = os.path.join(opt_dir, fname)
+            if os.path.isfile(fpath):
+                mounts.extend(["-v", f"{fpath}:{fpath}:ro"])
+
+    if extra_ro_binds:
+        for host_path, container_path in extra_ro_binds:
+            mounts.extend(["-v", f"{host_path}:{container_path}:ro"])
+    return mounts
+
+
+def build_podman_wine_cmd(
+    container_name,
+    dev_path,
+    opt_dir,
+    exe_in_container,
+    uid=None,
+    winedebug="fixme-all,err-all",
+    extra_ro_binds=None,
+    image=CANONICAL_IMAGE,
+):
+    """
+    Construct the hardened, rootless/rootful-compatible Podman command line for
+    running a Wine UMDF harness binary against the 06cb:0081 USB sensor.
+    Note: uunicorn/wine's WinUsb_Initialize requires USB_SCRIPT to be non-empty;
+    pointing it to /dev/null avoids tmpfs trace file allocation.
+    """
+    mounts = build_container_mounts(opt_dir, uid=uid, extra_ro_binds=extra_ro_binds)
+    entry_script = (
+        "mkdir -p /tmp/.wine/drive_c && "
+        f"printf '{USB_VID_PID}\\n' > /tmp/.wine/drive_c/usb.txt && "
+        'exec wine64 "$1"'
+    )
+    return (
+        [
+            "podman",
+            "run",
+            "--pull=never",
+            "--rm",
+            "--init",
+            "--name",
+            container_name,
+            "--net=none",
+            "--cap-drop=ALL",
+            "--security-opt",
+            "label=disable",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,mode=1777",
+            "--device",
+            dev_path,
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "WINEPREFIX=/tmp/.wine",
+            "-e",
+            "WINEDLLOVERRIDES=mscoree,mshtml=",
+            "-e",
+            f"WINEPATH={opt_dir};{MINGW_WINEPATH}",
+            "-e",
+            f"WINEDEBUG={winedebug}",
+            "-e",
+            "USB_SCRIPT=/dev/null",
+            "-w",
+            opt_dir,
+        ]
+        + mounts
+        + [image, "sh", "-c", entry_script, "_", exe_in_container]
+    )
+
+
+def stop_container_proc(proc, container_name, clean_env, needs_rm=True):
+    """Terminate container subprocess cleanly and force-remove container if needed."""
+    clean_exit = False
+    if proc is not None:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+        elif proc.returncode == 0:
+            clean_exit = True
+
+    if needs_rm and not clean_exit:
+        try:
+            subprocess.run(
+                ["podman", "rm", "-f", container_name],
+                env=clean_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+            )
+        except Exception:
+            pass
+
+
+class SensorSession:
+    """
+    Unified lifecycle manager handling hardware lock acquisition, signal handlers,
+    temporary binary cleanup, and container teardown before lock release.
+    """
+
+    def __init__(self, tool_name, mode="interactive", lock_timeout=3.5, uid=None):
+        self.tool_name = tool_name
+        self.mode = mode
+        self.lock_timeout = lock_timeout
+        self.uid = os.geteuid() if uid is None else uid
+        self.pid = os.getpid()
+        self.container_name = f"synaptics-bio-{tool_name}-{self.pid}"
+        self.clean_env = get_clean_env(self.uid)
+        self.lock_fd = None
+        self.needs_rm = False
+        self._temp_files = []
+        self._cleaned = False
+
+    def acquire(self):
+        self.lock_fd = acquire_hardware_lock(mode=self.mode, timeout=self.lock_timeout)
+        if not self.lock_fd:
+            return False
+        atexit.register(self.cleanup)
+
+        def _sig_handler(signum, frame):
+            sys.exit(1)
+
+        import sys
+
+        signal.signal(signal.SIGTERM, _sig_handler)
+        signal.signal(signal.SIGINT, _sig_handler)
+        try:
+            signal.signal(signal.SIGHUP, _sig_handler)
+        except Exception:
+            pass
+        return True
+
+    def register_temp_file(self, path):
+        if path and path not in self._temp_files:
+            self._temp_files.append(path)
+        return path
+
+    def remove_temp_files(self):
+        while self._temp_files:
+            p = self._temp_files.pop()
+            try:
+                if os.path.exists(p) or os.path.islink(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+
+    def stop_proc(self, proc):
+        stop_container_proc(proc, self.container_name, self.clean_env, needs_rm=self.needs_rm)
+        self.needs_rm = False
+
+    def run_monitored(self, cmd, on_line, total_timeout=180.0, idle_timeout=60.0, cwd=None):
+        """
+        Execute a container command while streaming stdout lines to on_line(line)
+        and enforcing both total and idle timeouts so interactive tools never hold
+        the hardware lock indefinitely.
+        Returns (returncode, timed_out).
+        """
+        proc = None
+        timed_out = False
+        start_t = time.monotonic()
+        last_activity = start_t
+        try:
+            self.needs_rm = True
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=self.clean_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                bufsize=1,
+            )
+            while True:
+                now = time.monotonic()
+                if (total_timeout and now - start_t > total_timeout) or (
+                    idle_timeout and now - last_activity > idle_timeout
+                ):
+                    timed_out = True
+                    break
+
+                rlist, _, _ = select.select([proc.stdout], [], [], 0.5)
+                if not rlist:
+                    if proc.poll() is not None:
+                        break
+                    continue
+
+                line = proc.stdout.readline()
+                if not line:
+                    if proc.poll() is not None:
+                        break
+                    continue
+
+                last_activity = time.monotonic()
+                if on_line(line) is False:
+                    break
+
+            if not timed_out and proc.poll() is None:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+            return (proc.returncode if proc is not None else None), timed_out
+        finally:
+            self.stop_proc(proc)
+
+    def cleanup(self):
+        if self._cleaned:
+            return
+        self._cleaned = True
+        if self.needs_rm:
+            stop_container_proc(None, self.container_name, self.clean_env, needs_rm=True)
+            self.needs_rm = False
+        self.remove_temp_files()
+        release_hardware_lock(self.lock_fd)
+        self.lock_fd = None
 
 
 def parse_decrypted_identity_label(line):
@@ -612,13 +1056,6 @@ def parse_decrypted_identity_label(line):
 def parse_winbio_sid_rid(winbio_identity):
     """
     Extract the 32-bit RID (Linux UID) from a 0x4c-byte WINBIO_IDENTITY structure.
-    Layout:
-      +0x00..+0x04: Type (3 = WINBIO_ID_TYPE_SID)
-      +0x04..+0x08: SID byte size (8 + 4 * SubAuthorityCount)
-      +0x08:        SID Revision (1)
-      +0x09:        SubAuthorityCount (1..15)
-      +0x0a..+0x10: 6-byte IdentifierAuthority
-      +0x10..:      SubAuthorityCount little-endian uint32 values; last entry is RID
     """
     if len(winbio_identity) < 0x4C:
         return None
@@ -641,15 +1078,6 @@ def parse_identify_buffer(line, all_identities=None):
     """
     Parse the authoritative IdentifyFeatureSet (IOCTL 0x442004) return buffer
     printed as 'Got back 0x888 bytes: <hex>' or 'Got back 0x1890 bytes: <hex>'.
-
-    Returns None if line is not an IdentifyFeatureSet buffer, or a dict:
-      {
-        "matched": bool,
-        "rc": int,
-        "rid": Optional[int],
-        "label": Optional[str],
-        "subfactor": int,
-      }
     """
     if "Got back 0x888 bytes:" not in line and "Got back 0x1890 bytes:" not in line:
         return None
@@ -679,8 +1107,6 @@ def parse_identify_buffer(line, all_identities=None):
 
     rid = parse_winbio_sid_rid(block[:0x4C])
     label = None
-
-    # Primary structured payload at +0x78 (8-byte LE length) and +0x80 (NUL-terminated UTF-8 string)
     payload_len = struct.unpack_from("<Q", block, 0x78)[0]
     if 2 <= payload_len <= 32 and 0x80 + payload_len <= len(block):
         raw_id = block[0x80 : 0x80 + payload_len]
@@ -692,23 +1118,41 @@ def parse_identify_buffer(line, all_identities=None):
             except UnicodeDecodeError:
                 pass
 
-    # Secondary structured scan inside payload region if driver offset differs
-    if label is None and all_identities:
-        payload_region = block[0x4C:]
-        for candidate in sorted(all_identities, key=len, reverse=True):
-            cand_bytes = candidate.encode("utf-8")
-            null_len = len(cand_bytes) + 1
-            tag_pattern = b"\x00\x01" + struct.pack("<H", null_len) + cand_bytes + b"\x00"
-            qword_pattern = struct.pack("<Q", null_len) + cand_bytes + b"\x00"
-            if tag_pattern in payload_region or qword_pattern in payload_region:
-                label = candidate
-                break
-
     return {
         "matched": True,
         "rc": 0,
         "rid": rid,
         "label": label,
+        "subfactor": subfactor,
+    }
+
+
+def parse_duplicate_check_buffer(line):
+    """
+    Parse EngineAdapterCheckForDuplicate (IOCTL 0x442014) 0x50-byte response:
+      [+0x00..+0x4B] WINBIO_IDENTITY of existing template owner (if duplicate)
+      [+0x4C]        WINBIO_BIOMETRIC_SUBTYPE (0xF5..0xFE -> slot 1..10)
+      [+0x4D]        BOOLEAN Duplicate
+    """
+    if "Got back 0x50 bytes:" not in line:
+        return None
+    try:
+        hex_part = line.split("bytes:", 1)[1].strip()
+        raw_bytes = bytes.fromhex(hex_part)
+    except Exception:
+        return None
+    if len(raw_bytes) != 0x50:
+        return None
+
+    rid = parse_winbio_sid_rid(raw_bytes[:0x4C])
+    subfactor = raw_bytes[0x4C]
+    dup_flag = raw_bytes[0x4D]
+    slot = (subfactor - 0xF4) if (0xF5 <= subfactor <= 0xFE) else None
+    is_dup = bool(dup_flag) or (rid is not None)
+    return {
+        "duplicate": is_dup,
+        "rid": rid,
+        "slot": slot,
         "subfactor": subfactor,
     }
 
@@ -724,11 +1168,6 @@ def build_auth_policy(ident_map, target_user, uid_lookup=None):
     """
     Build strict authorization rules for target_user from identities.json.
     Fails closed: if target_user has no configured aliases, returns empty rules.
-
-    Returns (rules, all_identities, uid_to_user):
-      - rules: list of {"uid": Optional[int], "labels": set[str], "alias": str}
-      - all_identities: set[str] of all known hardware labels across identities.json
-      - uid_to_user: dict[int, str] mapping Linux UIDs to usernames for diagnostics
     """
     if uid_lookup is None:
         uid_lookup = _default_uid_lookup
@@ -780,8 +1219,6 @@ def build_auth_policy(ident_map, target_user, uid_lookup=None):
         if alias_uid is not None:
             rules.append({"uid": alias_uid, "labels": labels, "alias": alias})
         elif target_uid is not None and alias == target_trunc:
-            # Truncated hardware label for target_user (e.g. "alexander": ["alexand"])
-            # Bind strictly to target_user's Linux UID to prevent 7-char prefix collisions.
             rules.append({"uid": target_uid, "labels": labels, "alias": alias})
 
     return rules, all_identities, uid_to_user
@@ -790,8 +1227,7 @@ def build_auth_policy(ident_map, target_user, uid_lookup=None):
 def evaluate_match(rules, matched_rid, matched_label):
     """
     Evaluate whether an on-chip match (rid, label) satisfies any authorization rule.
-    Every rule requires matched_rid to strictly match the expected Linux UID,
-    preventing 7-character username prefix collisions across different accounts.
+    Every rule requires matched_rid to strictly match the expected Linux UID.
     """
     if not rules or matched_rid is None:
         return False
@@ -805,15 +1241,79 @@ def evaluate_match(rules, matched_rid, matched_label):
     return False
 
 
-def _verify_binary_signatures(data, signatures, label):
-    for offset, expected in signatures.items():
-        actual = bytes(data[offset : offset + len(expected)])
+def pe_vma_to_offset(data, vma):
+    """
+    Resolve a .text Virtual Memory Address (VMA) in a PE32+ executable to its raw file offset.
+    """
+    if len(data) < 0x200 or data[:2] != b"MZ":
+        raise ValueError("Invalid PE executable header (missing MZ signature).")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise ValueError("Invalid PE executable header (missing PE signature).")
+    num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_hdr_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    sec_table_off = pe_off + 24 + opt_hdr_size
+    rva = vma - _PE_IMAGE_BASE
+
+    for i in range(num_sections):
+        sh_off = sec_table_off + i * 40
+        if sh_off + 40 > len(data):
+            break
+        name = bytes(data[sh_off : sh_off + 8]).rstrip(b"\x00")
+        virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, sh_off + 8)
+        span = max(virt_size, raw_size)
+        if name == b".text" and virt_addr <= rva < virt_addr + span:
+            file_off = raw_ptr + (rva - virt_addr)
+            if file_off < len(data):
+                return file_off
+
+    raise ValueError(f"VMA 0x{vma:x} not found in PE .text section.")
+
+
+def _apply_pe_vma_patches(src_path, dst_path, expected_vmas, patch_vmas, mode=0o700):
+    with open(src_path, "rb") as f:
+        data = bytearray(f.read())
+
+    for vma, expected in expected_vmas.items():
+        off = pe_vma_to_offset(data, vma)
+        actual = bytes(data[off : off + len(expected)])
         if actual != expected:
             raise ValueError(
-                f"Unexpected {label} binary bytes at offset 0x{offset:x}: "
+                f"Unexpected enroll.exe binary bytes at VMA 0x{vma:x} (offset 0x{off:x}): "
                 f"expected {expected.hex()}, got {actual.hex()}. "
                 "Refusing to patch an unrecognized enroll.exe binary."
             )
+
+    for vma, patch_bytes in patch_vmas.items():
+        off = pe_vma_to_offset(data, vma)
+        data[off : off + len(patch_bytes)] = patch_bytes
+
+    tmp_dst = f"{dst_path}.tmp.{os.getpid()}"
+    fd = os.open(tmp_dst, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "wb") as f_out:
+            f_out.write(data)
+        os.chmod(tmp_dst, mode)
+        os.replace(tmp_dst, dst_path)
+    except Exception:
+        try:
+            os.unlink(tmp_dst)
+        except OSError:
+            pass
+        raise
+
+
+def patch_identify_binary(src_path, dst_path, mode=0o755):
+    """
+    Synthesize identify.exe from the canonical enroll.exe binary by NOP-ing out
+    Sleep(3000), enroll(), and Sleep(10000) so main() runs setMode(2) -> identify().
+    """
+    patches = {
+        0x40489E: b"\x90" * 14,
+        0x4048B8: b"\x90" * 5,
+        0x4048E1: b"\x90" * 14,
+    }
+    _apply_pe_vma_patches(src_path, dst_path, _IDENTIFY_EXPECTED_VMA, patches, mode=mode)
 
 
 def patch_enroll_binary(src_path, dst_path, target_user, target_uid, finger_id=1):
@@ -826,33 +1326,17 @@ def patch_enroll_binary(src_path, dst_path, target_user, target_uid, finger_id=1
     if not isinstance(target_uid, int) or isinstance(target_uid, bool) or not (0 <= target_uid <= MAX_WINBIO_RID):
         raise ValueError(f"target_uid must be between 0 and {MAX_WINBIO_RID}, got {target_uid}")
 
-    with open(src_path, "rb") as f:
-        data = bytearray(f.read())
-
-    _verify_binary_signatures(data, _ENROLL_EXPECTED_ORIG, "enroll.exe")
-
-    # 1. Patch UID (RID) at 0x1413..0x1417
-    data[0x1413:0x1417] = struct.pack("<I", target_uid)
-
-    # 2. Patch SubFactor (Slot 1 = 0xF5 .. Slot 10 = 0xFE) at 0x143a..0x143e
-    subfactor = 0xF4 + finger_id
-    data[0x143A:0x143E] = struct.pack("<I", subfactor)
-
-    # 3. Patch Identity Name at 0x1447..0x1455 (length dword, 2-byte movabs opcode preserved, 8-byte padded name)
     name_bytes = truncate_utf8_label(target_user, 7).encode("utf-8") + b"\x00"
     name_padded = name_bytes.ljust(8, b"\x00")
-    data[0x1447:0x144B] = struct.pack("<I", len(name_bytes))
-    data[0x144D:0x1455] = name_padded
-
-    # 4. Patch Sleep(3000) at 0x3eaa: ff d0 -> 90 90
-    data[0x3EAA:0x3EAC] = b"\x90\x90"
-
-    # 5. Patch jump over Sleep(10000) + identify() at 0x3ebd: 90 90 -> eb 41
-    data[0x3EBD:0x3EBF] = b"\xeb\x41"
-
-    with open(dst_path, "wb") as f:
-        f.write(data)
-    os.chmod(dst_path, 0o700)
+    patches = {
+        0x401E13: struct.pack("<I", target_uid),
+        0x401E3A: struct.pack("<I", 0xF4 + finger_id),
+        0x401E47: struct.pack("<I", len(name_bytes)),
+        0x401E4D: name_padded,
+        0x4048AA: b"\x90\x90",
+        0x4048BD: b"\xeb\x41",
+    }
+    _apply_pe_vma_patches(src_path, dst_path, _ENROLL_EXPECTED_VMA, patches, mode=0o700)
 
 
 def patch_delete_binary(src_path, dst_path, target_uid, finger_id=None):
@@ -865,35 +1349,16 @@ def patch_delete_binary(src_path, dst_path, target_uid, finger_id=None):
     if not isinstance(target_uid, int) or isinstance(target_uid, bool) or not (0 <= target_uid <= MAX_WINBIO_RID):
         raise ValueError(f"target_uid must be between 0 and {MAX_WINBIO_RID}, got {target_uid}")
 
-    with open(src_path, "rb") as f:
-        data = bytearray(f.read())
-
-    _verify_binary_signatures(data, _DELETE_EXPECTED_ORIG, "enroll.exe")
-
-    # 1. Patch call in main() at 0x3eb8 from enroll() to deleteRecord()
-    # deleteRecord() is at VMA 0x402dd7; call instruction is at VMA 0x4048b8
     rel_delete = 0x402DD7 - (0x4048B8 + 5)
-    data[0x3EB8:0x3EBD] = b"\xe8" + struct.pack("<i", rel_delete)
-
-    # 2. Patch target UID (RID) in deleteRecord() at 0x2423..0x2427
-    data[0x2423:0x2427] = struct.pack("<I", target_uid)
-
-    # 3. Patch SubFactor in deleteRecord() at 0x244a..0x244e
-    if finger_id is None or finger_id == 0 or finger_id == 0xFF:
-        subfactor = 0xFF
-    else:
-        subfactor = 0xF4 + finger_id
-    data[0x244A:0x244E] = struct.pack("<I", subfactor)
-
-    # 4. Patch Sleep(3000) at 0x3eaa: ff d0 -> 90 90
-    data[0x3EAA:0x3EAC] = b"\x90\x90"
-
-    # 5. Patch jump over Sleep(10000) + identify() at 0x3ebd: 90 90 -> eb 41
-    data[0x3EBD:0x3EBF] = b"\xeb\x41"
-
-    with open(dst_path, "wb") as f:
-        f.write(data)
-    os.chmod(dst_path, 0o700)
+    subfactor = 0xFF if (finger_id is None or finger_id in (0, 0xFF)) else (0xF4 + finger_id)
+    patches = {
+        0x4048B8: b"\xe8" + struct.pack("<i", rel_delete),
+        0x402E23: struct.pack("<I", target_uid),
+        0x402E4A: struct.pack("<I", subfactor),
+        0x4048AA: b"\x90\x90",
+        0x4048BD: b"\xeb\x41",
+    }
+    _apply_pe_vma_patches(src_path, dst_path, _DELETE_EXPECTED_VMA, patches, mode=0o700)
 
 
 def atomic_write_json(path, data, mode=0o644):
@@ -917,16 +1382,7 @@ def atomic_write_json(path, data, mode=0o644):
 def update_identities_file(opt_dir, target_user, finger_id):
     """Record a newly enrolled finger slot in identities.json atomically."""
     cfg_file = os.path.join(opt_dir, "identities.json")
-    data = {}
-    if os.path.exists(cfg_file):
-        try:
-            with open(cfg_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            data = {}
-
-    if not isinstance(data, dict):
-        data = {}
+    data = load_identities(opt_dir)
 
     if target_user not in data or not isinstance(data[target_user], list):
         data[target_user] = []
@@ -945,11 +1401,25 @@ def update_identities_file(opt_dir, target_user, finger_id):
     atomic_write_json(cfg_file, data, mode=0o644)
 
 
+def _prune_shared_aliases(data, removed_user):
+    """Remove an unenrolled username from any shared-account alias lists (e.g. 'root')."""
+    empty_accounts = []
+    for account, aliases in list(data.items()):
+        if account.startswith("_") or not isinstance(aliases, list):
+            continue
+        if removed_user in aliases:
+            data[account] = [a for a in aliases if a != removed_user]
+            if not data[account] and account not in data.get("_metadata", {}):
+                empty_accounts.append(account)
+    for account in empty_accounts:
+        data.pop(account, None)
+
+
 def update_identities_after_delete(opt_dir, target_user, finger_id=None):
     """
     Update identities.json after deleting a single slot or unenrolling a user.
-    If deleting a single slot when _metadata has no record for target_user, preserve
-    the user's identity entry rather than wiping it unexpectedly.
+    If a user is completely unenrolled (or their last tracked slot is deleted),
+    also prune their username from shared-account alias lists so no dangling aliases remain.
     """
     cfg_file = os.path.join(opt_dir, "identities.json")
     if not os.path.exists(cfg_file):
@@ -968,9 +1438,10 @@ def update_identities_after_delete(opt_dir, target_user, finger_id=None):
     if not isinstance(meta, dict):
         meta = {}
 
-    if finger_id is None or finger_id == 0 or finger_id == 0xFF:
+    if finger_id is None or finger_id in (0, 0xFF):
         meta.pop(target_user, None)
         data.pop(target_user, None)
+        _prune_shared_aliases(data, target_user)
     else:
         user_meta = meta.get(target_user)
         if isinstance(user_meta, dict) and isinstance(user_meta.get("enrolled_fingers"), list):
@@ -982,5 +1453,6 @@ def update_identities_after_delete(opt_dir, target_user, finger_id=None):
             if had_slots and not enrolled:
                 meta.pop(target_user, None)
                 data.pop(target_user, None)
+                _prune_shared_aliases(data, target_user)
 
     atomic_write_json(cfg_file, data, mode=0o644)

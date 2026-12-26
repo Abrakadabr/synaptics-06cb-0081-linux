@@ -1,6 +1,8 @@
 # Containerfile for Synaptics 06cb:0081 WinUSB / UMDF Execution Environment
-# Builds a headless 64-bit Wine runtime equipped with the fake WinUSB stub driver
+# Builds a headless 64-bit Wine runtime equipped with the fake WinUSB stub driver.
 # Source repository: https://github.com/uunicorn/wine (branch: hacking/validiy-sensor)
+# Note: Debian Bullseye is retained intentionally because uunicorn/wine commit 7a69a82
+# links directly against OpenSSL 1.1 (libssl1.1) and GCC 10 ABI conventions.
 
 FROM debian:bullseye AS builder
 
@@ -57,7 +59,8 @@ RUN ./configure \
     LDFLAGS='-Wl,-Bsymbolic-functions -Wl,-z,relro -Wl,-z,now -Wl,-rpath,/usr/lib/x86_64-linux-gnu/wine'
 
 RUN make -j"$(nproc)"
-RUN make DESTDIR=build install
+RUN make DESTDIR=build install && \
+    find build -type f \( -name '*.so' -o -name '*.so.*' -o -executable \) -exec strip --strip-unneeded {} + 2>/dev/null || true
 
 # Minimal runtime container stage
 FROM debian:bullseye-slim
@@ -76,5 +79,8 @@ COPY --from=builder /usr/lib/gcc/x86_64-w64-mingw32/10-win32/libstdc++-6.dll \
                     /usr/lib/gcc/x86_64-w64-mingw32/10-win32/libgcc_s_seh-1.dll \
                     /usr/lib/gcc/x86_64-w64-mingw32/10-win32/libssp-0.dll \
                     /usr/lib/gcc/x86_64-w64-mingw32/10-win32/
+
+ENV WINEDLLOVERRIDES="mscoree,mshtml=" \
+    WINEPATH="/usr/lib/gcc/x86_64-w64-mingw32/10-win32;/usr/x86_64-w64-mingw32/lib"
 
 WORKDIR /root

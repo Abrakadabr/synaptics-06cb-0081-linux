@@ -36,7 +36,5 @@ usb-trace*.txt
 __pycache__/
 *.pyc
 
-# Keep dist files and precompiled open-source harness executables
-!identities.json.dist
-!src/identify.exe
+# Keep canonical open-source harness executable
 !src/enroll.exe

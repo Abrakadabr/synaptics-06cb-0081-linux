@@ -1,8 +1,9 @@
 # src/Makefile
-# Cross-compiles the Wine UMDF biometric harness binaries for Synaptics 06cb:0081
+# Cross-compiles the Wine UMDF biometric harness binary for Synaptics 06cb:0081
 
 CXX ?= x86_64-w64-mingw32-g++
 DLLTOOL ?= x86_64-w64-mingw32-dlltool
+STRIP ?= x86_64-w64-mingw32-strip
 
 WDK_INCLUDE ?= /usr/include/wdf/umdf/1.11
 WINE_LIB ?= /usr/lib/x86_64-linux-gnu/wine
@@ -22,8 +23,9 @@ libpropsys.a:
 		echo "Note: libpropsys.def not found in standard wine paths. Using pre-existing libpropsys.a if present."; \
 	fi
 
-a.exe: hello.cc breakpoints.c breakpoints.h libpropsys.a
-	$(CXX) $(CXXFLAGS) $(INCLUDES) hello.cc breakpoints.c $(LIBS) -o $@
+a.exe: hello.cc libpropsys.a
+	$(CXX) $(CXXFLAGS) $(INCLUDES) hello.cc $(LIBS) -o $@
+	$(STRIP) --strip-unneeded $@
 
 clean:
 	rm -f a.exe libpropsys.a

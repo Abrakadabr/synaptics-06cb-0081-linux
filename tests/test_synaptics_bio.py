@@ -3,13 +3,16 @@
 
 import importlib.machinery
 import importlib.util
-import json
+import io
 import os
+import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "lib"))
@@ -61,13 +64,10 @@ class TestPacketParsing(unittest.TestCase):
         self.assertEqual(bio.parse_decrypted_identity_label(f"Decrypted: {pkt.hex()}"), "alex")
 
     def test_parse_decrypted_identity_label_rejects_bad_packets(self):
-        # Missing NUL terminator
         bad = b"\x08\x00\x03\x00\x0c\x00\x00\x00\x00\x01" + struct.pack("<H", 4) + b"alex"
         self.assertIsNone(bio.parse_decrypted_identity_label(f"Decrypted: {bad.hex()}"))
-        # Wrong subtype tag
         bad_tag = b"\x08\x00\x03\x00\x0c\x00\x00\x00\x00\x02" + struct.pack("<H", 5) + b"alex\x00"
         self.assertIsNone(bio.parse_decrypted_identity_label(f"Decrypted: {bad_tag.hex()}"))
-        # Invalid chars
         bad_chars = b"\x08\x00\x03\x00\x0c\x00\x00\x00\x00\x01" + struct.pack("<H", 6) + b"a;id;\x00"
         self.assertIsNone(bio.parse_decrypted_identity_label(f"Decrypted: {bad_chars.hex()}"))
 
@@ -90,6 +90,18 @@ class TestPacketParsing(unittest.TestCase):
         self.assertFalse(res["matched"])
         self.assertEqual(res["rc"], 0x8009801F)
         self.assertIsNone(res["rid"])
+
+    def test_parse_duplicate_check_buffer(self):
+        clean_buf = b"\x00" * 0x50
+        res_clean = bio.parse_duplicate_check_buffer(f"Got back 0x50 bytes: {clean_buf.hex()}")
+        self.assertEqual(res_clean, {"duplicate": False, "rid": None, "slot": None, "subfactor": 0})
+
+        dup_buf = bytearray(0x50)
+        dup_buf[:0x4C] = _make_winbio_identity(1001)
+        dup_buf[0x4C] = 0xF6  # Slot 2
+        dup_buf[0x4D] = 1
+        res_dup = bio.parse_duplicate_check_buffer(f"Got back 0x50 bytes: {dup_buf.hex()}")
+        self.assertEqual(res_dup, {"duplicate": True, "rid": 1001, "slot": 2, "subfactor": 0xF6})
 
 
 class TestAuthorizationIsolation(unittest.TestCase):
@@ -120,13 +132,10 @@ class TestAuthorizationIsolation(unittest.TestCase):
         rules_s1, _, _ = bio.build_auth_policy(ident_map, "student1", self.uid_lookup)
         rules_s2, _, _ = bio.build_auth_policy(ident_map, "student2", self.uid_lookup)
 
-        # student1's finger (RID 1002, truncated label "student")
         self.assertTrue(bio.evaluate_match(rules_s1, 1002, "student"))
         self.assertFalse(bio.evaluate_match(rules_s2, 1002, "student"))
-        # Without RID, UID-bound rule must not pass on label alone
         self.assertFalse(bio.evaluate_match(rules_s2, None, "student"))
 
-        # student2's finger (RID 1003, truncated label "student")
         self.assertTrue(bio.evaluate_match(rules_s2, 1003, "student"))
         self.assertFalse(bio.evaluate_match(rules_s1, 1003, "student"))
 
@@ -161,38 +170,48 @@ class TestAuthorizationIsolation(unittest.TestCase):
 
 
 class TestBinaryPatchersAndIdentities(unittest.TestCase):
-    def test_patch_enroll_and_delete_binary(self):
+    def test_patch_identify_enroll_and_delete_binary(self):
         enroll_src = os.path.join(REPO_ROOT, "src", "enroll.exe")
         with tempfile.TemporaryDirectory() as tmp:
+            i_dst = os.path.join(tmp, "identify-test.exe")
+            bio.patch_identify_binary(enroll_src, i_dst)
+            with open(i_dst, "rb") as f:
+                id_bytes = f.read()
+            self.assertEqual(id_bytes[bio.pe_vma_to_offset(id_bytes, 0x40489E) :][:14], b"\x90" * 14)
+            self.assertEqual(id_bytes[bio.pe_vma_to_offset(id_bytes, 0x4048B8) :][:5], b"\x90" * 5)
+            self.assertEqual(id_bytes[bio.pe_vma_to_offset(id_bytes, 0x4048E1) :][:14], b"\x90" * 14)
+
             e_dst = os.path.join(tmp, "enroll-test.exe")
             bio.patch_enroll_binary(enroll_src, e_dst, "alexander", 1004, finger_id=3)
             with open(e_dst, "rb") as f:
                 ed = f.read()
-            self.assertEqual(struct.unpack_from("<I", ed, 0x1413)[0], 1004)
-            self.assertEqual(struct.unpack_from("<I", ed, 0x143A)[0], 0xF7)
-            self.assertEqual(struct.unpack_from("<I", ed, 0x1447)[0], 8)
-            self.assertEqual(ed[0x144D:0x1455], b"alexand\x00")
-            self.assertEqual(ed[0x3EAA:0x3EAC], b"\x90\x90")
-            self.assertEqual(ed[0x3EBD:0x3EBF], b"\xeb\x41")
+            self.assertEqual(struct.unpack_from("<I", ed, bio.pe_vma_to_offset(ed, 0x401E13))[0], 1004)
+            self.assertEqual(struct.unpack_from("<I", ed, bio.pe_vma_to_offset(ed, 0x401E3A))[0], 0xF7)
+            self.assertEqual(struct.unpack_from("<I", ed, bio.pe_vma_to_offset(ed, 0x401E47))[0], 8)
+            self.assertEqual(ed[bio.pe_vma_to_offset(ed, 0x401E4D) :][:8], b"alexand\x00")
+            self.assertEqual(ed[bio.pe_vma_to_offset(ed, 0x4048AA) :][:2], b"\x90\x90")
+            self.assertEqual(ed[bio.pe_vma_to_offset(ed, 0x4048BD) :][:2], b"\xeb\x41")
 
             d_dst = os.path.join(tmp, "delete-test.exe")
             bio.patch_delete_binary(enroll_src, d_dst, 1004, finger_id=None)
             with open(d_dst, "rb") as f:
                 dd = f.read()
-            self.assertEqual(struct.unpack_from("<I", dd, 0x2423)[0], 1004)
-            self.assertEqual(struct.unpack_from("<I", dd, 0x244A)[0], 0xFF)
-            self.assertEqual(dd[0x3EB8], 0xE8)
+            self.assertEqual(struct.unpack_from("<I", dd, bio.pe_vma_to_offset(dd, 0x402E23))[0], 1004)
+            self.assertEqual(struct.unpack_from("<I", dd, bio.pe_vma_to_offset(dd, 0x402E4A))[0], 0xFF)
+            self.assertEqual(dd[bio.pe_vma_to_offset(dd, 0x4048B8)], 0xE8)
 
             # Reject corrupted/unrecognized source binary
             bad_src = os.path.join(tmp, "bad.exe")
             with open(bad_src, "wb") as f:
                 f.write(b"\x00" * 0x5000)
             with self.assertRaises(ValueError):
+                bio.patch_identify_binary(bad_src, i_dst)
+            with self.assertRaises(ValueError):
                 bio.patch_enroll_binary(bad_src, e_dst, "alex", 1000, 1)
             with self.assertRaises(ValueError):
                 bio.patch_delete_binary(bad_src, d_dst, 1000, 1)
 
-            # Reject UIDs >= 2^31 (prevents 64-bit sign-extension in mov QWORD [rbp+0x40], imm32) or negative UIDs
+            # Reject UIDs >= 2^31 or negative UIDs
             with self.assertRaises(ValueError):
                 bio.patch_enroll_binary(enroll_src, e_dst, "alex", 0x80000000, 1)
             with self.assertRaises(ValueError):
@@ -202,38 +221,96 @@ class TestBinaryPatchersAndIdentities(unittest.TestCase):
             bio.patch_enroll_binary(enroll_src, e_dst, "alex@corp.local", 1006, finger_id=1)
             with open(e_dst, "rb") as f:
                 ed_dom = f.read()
-            self.assertEqual(ed_dom[0x144D:0x1455], b"alex@co\x00")
+            self.assertEqual(ed_dom[bio.pe_vma_to_offset(ed_dom, 0x401E4D) :][:8], b"alex@co\x00")
             self.assertEqual(bio.truncate_utf8_label("aabbcc\u00e9", 7), "aabbcc")
             res_dom = bio.parse_identify_buffer(_make_identify_line(1006, "alex@co", rc=0))
             self.assertEqual(res_dom["label"], "alex@co")
 
-    def test_identities_update_and_delete(self):
+    def test_identities_update_delete_and_shared_alias_pruning(self):
         with tempfile.TemporaryDirectory() as tmp:
+            bio.update_identities_file(tmp, "alex", 1)
             bio.update_identities_file(tmp, "kate", 1)
             bio.update_identities_file(tmp, "kate", 2)
-            with open(os.path.join(tmp, "identities.json"), "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.assertEqual(data["kate"], ["kate"])
-            self.assertEqual(data["_metadata"]["kate"]["enrolled_fingers"], [1, 2])
+
+            cfg = os.path.join(tmp, "identities.json")
+            data = bio.load_identities(tmp)
+            data["root"] = ["alex", "kate"]
+            bio.atomic_write_json(cfg, data)
 
             bio.update_identities_after_delete(tmp, "kate", finger_id=2)
-            with open(os.path.join(tmp, "identities.json"), "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = bio.load_identities(tmp)
             self.assertEqual(data["_metadata"]["kate"]["enrolled_fingers"], [1])
+            self.assertEqual(data["root"], ["alex", "kate"])
+
+            # Deleting kate's last enrolled slot removes kate AND prunes kate from root's shared aliases
+            bio.update_identities_after_delete(tmp, "kate", finger_id=1)
+            data = bio.load_identities(tmp)
+            self.assertNotIn("kate", data)
+            self.assertEqual(data["root"], ["alex"])
+
+            # Full unenroll of alex also drops now-empty shared 'root' entry
+            bio.update_identities_after_delete(tmp, "alex", finger_id=None)
+            data = bio.load_identities(tmp)
+            self.assertNotIn("alex", data)
+            self.assertNotIn("root", data)
 
             # Single-slot delete when user has no _metadata should NOT wipe manual data entry
             data["manual"] = ["manual"]
-            bio.atomic_write_json(os.path.join(tmp, "identities.json"), data)
+            bio.atomic_write_json(cfg, data)
             bio.update_identities_after_delete(tmp, "manual", finger_id=1)
-            with open(os.path.join(tmp, "identities.json"), "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.assertIn("manual", data)
+            self.assertIn("manual", bio.load_identities(tmp))
 
-            # Full unenroll removes entry completely
-            bio.update_identities_after_delete(tmp, "manual", finger_id=None)
-            with open(os.path.join(tmp, "identities.json"), "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.assertNotIn("manual", data)
+    def test_resolve_target_user_and_list_utf8_truncation(self):
+        with self.assertRaises(ValueError) as ctx:
+            bio.resolve_target_user("root", allow_root=False)
+        self.assertIn("Direct hardware enrollment/deletion for 'root' is not supported", str(ctx.exception))
+        self.assertEqual(bio.resolve_target_user("root", allow_root=True), "root")
+
+        del_mod = _load_script_module("bin/synaptics-bio-delete", "synaptics_bio_delete")
+        enroll_mod = _load_script_module("bin/synaptics-bio-enroll", "synaptics_bio_enroll")
+        with tempfile.TemporaryDirectory() as tmp:
+            bio.atomic_write_json(
+                os.path.join(tmp, "identities.json"),
+                {
+                    "aabbcc\u00e9": ["aabbcc\u00e9"],
+                    "_metadata": {"aabbcc\u00e9": {"enrolled_fingers": [1, 3]}},
+                },
+            )
+            self.assertEqual(enroll_mod.get_next_finger_id(tmp, "aabbcc\u00e9"), 2)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                del_mod.list_enrolled_profiles(tmp)
+            self.assertIn("(on-chip: aabbcc)", buf.getvalue())
+
+        # Subprocess invocation from repo bin/ must prioritize repo lib/ over /opt/synaptics-bio
+        for tool in ("bin/synaptics-bio-enroll", "bin/synaptics-bio-delete"):
+            res = subprocess.run(
+                [sys.executable, os.path.join(REPO_ROOT, tool), "--help"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("Usage:", res.stdout)
+
+        # Simulated /prefix/{bin,sbin->bin,lib} layout (Fedora sbin merge): empty sibling lib/
+        # must NOT short-circuit before falling back to /opt/synaptics-bio if installed outside repo.
+        if os.path.isfile("/opt/synaptics-bio/synaptics_bio_common.py"):
+            with tempfile.TemporaryDirectory() as fake_prefix:
+                bin_dir = os.path.join(fake_prefix, "bin")
+                lib_dir = os.path.join(fake_prefix, "lib")
+                sbin_link = os.path.join(fake_prefix, "sbin")
+                os.makedirs(bin_dir)
+                os.makedirs(lib_dir)  # Empty lib/ without synaptics_bio_common.py
+                os.symlink("bin", sbin_link)
+                for name in ("synaptics-bio-enroll", "synaptics-bio-delete"):
+                    shutil.copy2(os.path.join(REPO_ROOT, "bin", name), os.path.join(bin_dir, name))
+                    res = subprocess.run(
+                        [sys.executable, os.path.join(sbin_link, name), "--help"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("Usage:", res.stdout)
 
 
 class TestHelperScripts(unittest.TestCase):
@@ -253,16 +330,14 @@ class TestHelperScripts(unittest.TestCase):
                 patched[mod.EXPECTED_OFFSET : mod.EXPECTED_OFFSET + len(mod.PATCH_PATTERN)],
                 mod.PATCH_PATTERN,
             )
-            # Second invocation is idempotent
             self.assertTrue(mod.patch_dll(dll))
 
-            # Unrecognized file fails cleanly
             bad = os.path.join(tmp, "other.dll")
             with open(bad, "wb") as f:
                 f.write(b"\x00" * 0x20000)
             self.assertFalse(mod.patch_dll(bad))
 
-    def test_patch_lockscreen_apply_preserve_mode_and_revert(self):
+    def test_patch_lockscreen_all_ten_blocks_and_atomic_failure(self):
         mod = _load_script_module("scripts/patch-lockscreen.py", "patch_lockscreen")
         sample_qml = """Item {
     function handleMessage(msg) {
@@ -315,6 +390,24 @@ class TestHelperScripts(unittest.TestCase):
             repeat: true
             onTriggered: authenticator.startAuthenticating()
         }
+        ActiveScreenMonitor {
+            onActiveChanged: {
+                if(!active) {
+                    lockScreenRoot.uiVisible = false;
+                }
+            }
+        }
+        Keys.onEscapePressed: {
+            // If the escape key is pressed, kscreenlocker will turn off the screen.
+            // We do not want to show the password prompt in this case.
+            if (uiVisible) {
+                uiVisible = false;
+                if (Keyboards.KWinVirtualKeyboard.visible) {
+                    Keyboards.KWinVirtualKeyboard.active = false;
+                }
+                root.clearPassword();
+            }
+        }
         Timer {
             id: fadeoutTimer
             interval: 10000
@@ -343,16 +436,14 @@ class TestHelperScripts(unittest.TestCase):
             old_umask = os.umask(0o077)
             try:
                 self.assertTrue(mod.apply_patch(qml))
-                # Permissions must remain 0644 even under umask 0077
                 self.assertEqual(stat.S_IMODE(os.stat(qml).st_mode), 0o644)
                 with open(qml, "r", encoding="utf-8") as f:
                     patched_qml = f.read()
                 self.assertIn("property bool biometricPaused: false", patched_qml)
                 self.assertIn("!parent.biometricPaused", patched_qml)
-                self.assertIn('msg.includes("not \'")', patched_qml)
-                # Idempotent second run
+                self.assertIn('msg.includes("Scanned finger belongs to")', patched_qml)
+                self.assertNotIn('msg.includes("not \'")', patched_qml)
                 self.assertTrue(mod.apply_patch(qml))
-                # Revert restores exact original
                 self.assertTrue(mod.revert_patch(qml))
             finally:
                 os.umask(old_umask)
@@ -360,24 +451,54 @@ class TestHelperScripts(unittest.TestCase):
             with open(qml, "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), sample_qml)
 
-    def test_isolated_storage_conf_generation(self):
+            # Verify atomic rejection (no partial write) if any 1 of the 10 blocks drifts upstream
+            drifted_qml = sample_qml.replace("authenticator.startAuthenticating();", "authenticator.beginAuth();")
+            with open(qml, "w", encoding="utf-8") as f:
+                f.write(drifted_qml)
+            self.assertFalse(mod.apply_patch(qml))
+            with open(qml, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), drifted_qml)
+
+    def test_isolated_storage_conf_root_vs_rootless(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_store = os.path.join(tmp, "static-store")
-            runtime_dir = os.path.join(tmp, "runtime")
-            # Uninitialized store returns None
+            rt_user = os.path.join(tmp, "rt-user")
+            rt_root = os.path.join(tmp, "rt-root")
             self.assertIsNone(
-                bio.ensure_isolated_storage_conf(1000, tmp, static_store=fake_store, runtime_base=runtime_dir)
+                bio.ensure_isolated_storage_conf(1000, tmp, static_store=fake_store, runtime_base=rt_user)
             )
             os.makedirs(os.path.join(fake_store, "overlay-images"))
-            conf_path = bio.ensure_isolated_storage_conf(
-                1000, tmp, static_store=fake_store, runtime_base=runtime_dir
-            )
-            self.assertIsNotNone(conf_path)
-            self.assertEqual(stat.S_IMODE(os.stat(conf_path).st_mode), 0o600)
-            with open(conf_path, "r", encoding="utf-8") as f:
-                cfg = f.read()
-            self.assertIn(f'"{fake_store}"', cfg)
-            self.assertIn('driver = "overlay"', cfg)
+
+            conf_user = bio.ensure_isolated_storage_conf(1000, tmp, static_store=fake_store, runtime_base=rt_user)
+            self.assertIsNotNone(conf_user)
+            self.assertEqual(stat.S_IMODE(os.stat(conf_user).st_mode), 0o600)
+            with open(conf_user, "r", encoding="utf-8") as f:
+                cfg_u = f.read()
+            self.assertIn(f'"{fake_store}"', cfg_u)
+            self.assertIn('driver = "overlay"', cfg_u)
+
+            # Root uses native kernel overlay directly without forcing fuse-overlayfs
+            conf_root = bio.ensure_isolated_storage_conf(0, tmp, static_store=fake_store, runtime_base=rt_root)
+            self.assertIsNotNone(conf_root)
+            with open(conf_root, "r", encoding="utf-8") as f:
+                cfg_r = f.read()
+            self.assertNotIn("mount_program", cfg_r)
+
+    def test_session_logger_rotation_and_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "auth.log")
+            with bio.SessionLogger(log_path, max_bytes=200, keep_lines=3) as lg:
+                for i in range(10):
+                    lg.write(f"line-{i}-" + ("x" * 30) + "\n")
+            self.assertEqual(stat.S_IMODE(os.stat(log_path).st_mode), 0o600)
+            # Next session triggers rotation down to last 3 lines + 1 new line
+            with bio.SessionLogger(log_path, max_bytes=200, keep_lines=3) as lg2:
+                lg2.write("fresh-line\n")
+            with open(log_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+            self.assertEqual(len(lines), 4)
+            self.assertTrue(lines[0].startswith("line-7-"))
+            self.assertEqual(lines[-1], "fresh-line\n")
 
     def test_get_proc_ppid_current_process(self):
         self.assertEqual(bio.get_proc_ppid(os.getpid()), os.getppid())
@@ -389,36 +510,28 @@ class TestHelperScripts(unittest.TestCase):
             with open(os.path.join(pid_dir, "status"), "w", encoding="utf-8") as f:
                 f.write("Name:\tpython3\nUid:\t1000\t1000\t1000\t1000\n")
 
-            # Legitimate lockscreen helper invocation
             with open(os.path.join(pid_dir, "cmdline"), "wb") as f:
                 f.write(b"/usr/bin/python3\x00/usr/local/bin/synaptics-bio-auth\x00--lockscreen\x00")
             self.assertTrue(bio.is_lockscreen_auth_process(4242, expected_uid=1000, proc_root=tmp))
             self.assertFalse(bio.is_lockscreen_auth_process(4242, expected_uid=1001, proc_root=tmp))
             self.assertFalse(bio.is_lockscreen_auth_process(4242, expected_uid="1000", proc_root=tmp))
 
-            # Unrelated editor/command mentioning synaptics-bio-auth and --lockscreen must be rejected
             with open(os.path.join(pid_dir, "cmdline"), "wb") as f:
                 f.write(b"/usr/bin/vim\x00/usr/local/bin/synaptics-bio-auth\x00--lockscreen\x00")
             self.assertFalse(bio.is_lockscreen_auth_process(4242, expected_uid=1000, proc_root=tmp))
 
-            # Missing status file must fail closed
             os.remove(os.path.join(pid_dir, "status"))
             self.assertFalse(bio.is_lockscreen_auth_process(4242, expected_uid=1000, proc_root=tmp))
 
     def test_hardware_lock_acquire_release_and_preemption(self):
-        import subprocess as sp
-
         with tempfile.TemporaryDirectory() as tmp:
             paths = (os.path.join(tmp, "lock"), os.path.join(tmp, "meta"))
             fd1 = bio.acquire_hardware_lock(mode="interactive", timeout=0.5, lock_paths=paths)
             self.assertIsNotNone(fd1)
 
-            # Lockscreen caller fails immediately when lock is already held
             self.assertIsNone(bio.acquire_hardware_lock(mode="lockscreen", timeout=0.5, lock_paths=paths))
             bio.release_hardware_lock(fd1, lock_paths=paths)
 
-            # Spawn a child simulating a lockscreen holder that releases on SIGTERM after 0.25s,
-            # while caller passes timeout=0.1s to verify post-preemption retry still succeeds!
             helper_dir = os.path.join(tmp, "bin")
             os.makedirs(helper_dir)
             fake_auth = os.path.join(helper_dir, "synaptics-bio-auth")
@@ -439,7 +552,11 @@ class TestHelperScripts(unittest.TestCase):
                     "time.sleep(10)\n"
                 )
             os.chmod(fake_auth, 0o755)
-            child = sp.Popen([sys.executable, fake_auth, "--lockscreen", paths[0], paths[1]], stdout=sp.PIPE, text=True)
+            child = subprocess.Popen(
+                [sys.executable, fake_auth, "--lockscreen", paths[0], paths[1]],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
             try:
                 self.assertEqual(child.stdout.readline().strip(), "LOCKED")
                 fd2 = bio.acquire_hardware_lock(mode="interactive", timeout=0.1, lock_paths=paths)
@@ -452,14 +569,13 @@ class TestHelperScripts(unittest.TestCase):
                     child.kill()
                 child.wait()
 
-    def test_calibration_permissions_and_container_mounts(self):
+    def test_calibration_permissions_container_mounts_and_podman_cmd(self):
         auth_mod = _load_script_module("bin/synaptics-bio-auth", "synaptics_bio_auth")
         with tempfile.TemporaryDirectory() as tmp:
             cal = os.path.join(tmp, "CalibrationData.blob")
             ts = os.path.join(tmp, "LastUpdateSystemTimeStamp.uint")
             bad_link = os.path.join(tmp, "Symlink.uint")
 
-            # Before CalibrationData.blob exists, non-root still mounts completely :ro
             self.assertEqual(auth_mod._build_container_mounts(tmp, uid=1000), ["-v", f"{tmp}:{tmp}:ro"])
             self.assertEqual(auth_mod._build_container_mounts(tmp, uid=0), ["-v", f"{tmp}:{tmp}"])
 
@@ -476,10 +592,22 @@ class TestHelperScripts(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(ts).st_mode), 0o644)
             self.assertEqual(auth_mod._build_container_mounts(tmp, uid=0), ["-v", f"{tmp}:{tmp}:ro"])
 
+            cmd = bio.build_podman_wine_cmd(
+                container_name="test-bio",
+                dev_path="/dev/bus/usb/001/005",
+                opt_dir=tmp,
+                exe_in_container=bio.CONTAINER_HARNESS_PATH,
+                uid=0,
+                extra_ro_binds=[("/run/synaptics-bio/staging/enroll.exe", bio.CONTAINER_HARNESS_PATH)],
+            )
+            self.assertIn("--pull=never", cmd)
+            self.assertIn("USB_SCRIPT=/dev/null", cmd)
+            self.assertIn(f"{tmp}:{tmp}:ro", cmd)
+            self.assertIn(f"/run/synaptics-bio/staging/enroll.exe:{bio.CONTAINER_HARNESS_PATH}:ro", cmd)
+
     def test_sysfs_usb_discovery_and_calibration_extractor(self):
         ext_mod = _load_script_module("scripts/extract-calibration.py", "extract_calibration")
         with tempfile.TemporaryDirectory() as tmp:
-            # 1. Verify sysfs USB device path discovery
             other_dev = os.path.join(tmp, "1-1")
             syna_dev = os.path.join(tmp, "1-4")
             os.makedirs(other_dev)
@@ -498,22 +626,17 @@ class TestHelperScripts(unittest.TestCase):
                     f.write(dev + "\n")
             self.assertEqual(bio.get_usb_dev_path(os.path.join(tmp, "*")), "/dev/bus/usb/001/005")
 
-            # 2. Verify extract-calibration skips prefix inline DWORDs ('CalibrationDataVersion')
-            #    and extracts the real allocated binary 'CalibrationData' cell
             hive = bytearray(0x4000)
-            # Fake allocated inline DWORD vk cell at offset 0x1100: CalibrationDataVersion = 1
             off1 = 0x1100
             struct.pack_into("<i", hive, off1 - 4, -48)
             struct.pack_into("<2sHIIIHH", hive, off1, b"vk", 22, 0x80000004, 1, 4, 1, 0)
             hive[off1 + 20 : off1 + 42] = b"CalibrationDataVersion"
 
-            # Real data cell at hive cell offset 0x0500 (file offset 0x1500)
-            payload = b"\xaa\x55" * 600  # 1200 bytes
+            payload = b"\xaa\x55" * 600
             data_cell_file_off = 0x1000 + 0x0500
             struct.pack_into("<i", hive, data_cell_file_off, -(len(payload) + 4))
             hive[data_cell_file_off + 4 : data_cell_file_off + 4 + len(payload)] = payload
 
-            # Real allocated vk cell at file offset 0x1200
             off2 = 0x1200
             struct.pack_into("<i", hive, off2 - 4, -40)
             struct.pack_into("<2sHIIIHH", hive, off2, b"vk", 15, len(payload), 0x0500, 3, 1, 0)
@@ -526,6 +649,36 @@ class TestHelperScripts(unittest.TestCase):
             self.assertTrue(ext_mod.extract_calibration(hive_path, out_blob))
             with open(out_blob, "rb") as f:
                 self.assertEqual(f.read(), payload)
+
+    def test_installer_pam_rule_insertion(self):
+        install_sh = os.path.join(REPO_ROOT, "install.sh")
+        with open(install_sh, "r", encoding="utf-8") as f:
+            script_text = f.read()
+        fn_start = script_text.index("insert_pam_auth_rule() {")
+        fn_end = script_text.index('\necho "=========================================================="', fn_start)
+        fn_def = script_text[fn_start:fn_end]
+
+        rule = "auth       sufficient   pam_exec.so quiet stdout /usr/local/bin/synaptics-bio-auth"
+        cases = {
+            "fedora": "#%PAM-1.0\nauth       include      system-auth\naccount    include      system-auth\n",
+            "debian": "#%PAM-1.0\n@include common-auth\n@include common-account\n",
+            "arch": "#%PAM-1.0\nauth       include      system-login\naccount    include      system-login\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for distro, initial in cases.items():
+                pfile = os.path.join(tmp, f"sudo-{distro}")
+                with open(pfile, "w", encoding="utf-8") as f:
+                    f.write(initial)
+                res = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", f'{fn_def}\ninsert_pam_auth_rule "$1" "$2"', "_", pfile, rule],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                with open(pfile, "r", encoding="utf-8") as f:
+                    lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+                self.assertEqual(lines[1], rule)
+                self.assertTrue(os.path.isfile(f"{pfile}.orig-bio"))
 
 
 if __name__ == "__main__":

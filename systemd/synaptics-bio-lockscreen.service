@@ -6,6 +6,3 @@ ConditionPathExists=/usr/share/plasma/shells/org.kde.plasma.desktop/contents/loc
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/synaptics-bio-patch-lockscreen --apply
-
-[Install]
-WantedBy=multi-user.target

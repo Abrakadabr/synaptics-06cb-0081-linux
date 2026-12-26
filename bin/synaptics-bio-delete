@@ -3,29 +3,22 @@
 # Fingerprint deletion and user unenrollment utility for Synaptics 06cb:0081 Match-on-Chip sensor
 # Supports deleting specific finger slots (1-10) or completely unenrolling user profiles from on-chip storage.
 
-import atexit
-import json
 import os
 import pwd
-import signal
-import subprocess
+import struct
 import sys
 import time
 
-
-def _load_common():
-    script_path = os.path.abspath(__file__)
-    if script_path.startswith("/usr/local/bin/") or script_path.startswith("/usr/bin/"):
-        search_dirs = ["/opt/synaptics-bio"]
-    else:
-        repo_lib = os.path.join(os.path.dirname(os.path.dirname(script_path)), "lib")
-        search_dirs = [repo_lib, "/opt/synaptics-bio"]
-    for d in search_dirs:
-        if os.path.isdir(d) and d not in sys.path:
-            sys.path.insert(0, d)
-
-
-_load_common()
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+for _d in (
+    ["/opt/synaptics-bio"]
+    if _SCRIPT_DIR.startswith("/usr/")
+    else [os.path.join(os.path.dirname(_SCRIPT_DIR), "lib"), "/opt/synaptics-bio"]
+):
+    if os.path.isfile(os.path.join(_d, "synaptics_bio_common.py")):
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+        break
 
 import synaptics_bio_common as bio  # noqa: E402
 
@@ -36,14 +29,8 @@ def list_enrolled_profiles(opt_dir):
         print(f"No identities configuration found at {cfg_file}.")
         return
 
-    try:
-        with open(cfg_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception as e:
-        print(f"Error reading {cfg_file}: {e}", file=sys.stderr)
-        return
-
-    meta = data.get("_metadata", {})
+    data = bio.load_identities(opt_dir)
+    meta = data.get("_metadata", {}) if isinstance(data.get("_metadata"), dict) else {}
     users = set(k for k in data.keys() if not k.startswith("_")) | set(meta.keys())
 
     if not users:
@@ -57,17 +44,20 @@ def list_enrolled_profiles(opt_dir):
         try:
             uinfo = pwd.getpwnam(user)
             uid_str = f"UID: {uinfo.pw_uid}"
-        except Exception:
+        except KeyError:
             uid_str = "UID: unknown"
 
         slots = meta.get(user, {}).get("enrolled_fingers", [])
         slots_str = ", ".join(f"#{s}" for s in sorted(slots)) if slots else "None"
         aliases = data.get(user, [])
-        if aliases:
-            formatted = [f"{a} (on-chip: {a[:7]})" if len(a) > 7 else a for a in aliases]
+        if isinstance(aliases, list) and aliases:
+            formatted = []
+            for a in aliases:
+                trunc = bio.truncate_utf8_label(a, 7)
+                formatted.append(f"{a} (on-chip: {trunc})" if trunc != a else a)
             alias_str = ", ".join(formatted)
         else:
-            alias_str = user[:7] if len(user) > 7 else user
+            alias_str = bio.truncate_utf8_label(user, 7)
 
         print(f"User: {user} ({uid_str})")
         print(f"  Enrolled finger slots : {slots_str}")
@@ -120,7 +110,6 @@ def main():
         print("Example: sudo synaptics-bio-delete kate 2", file=sys.stderr)
         sys.exit(1)
 
-    # Parse flags and positional arguments strictly before locking hardware
     force = False
     is_all = False
     positional = []
@@ -143,71 +132,41 @@ def main():
         is_all = True
         positional.remove("all")
 
-    target_user = None
+    explicit_user = None
     finger_id = None
-
     for arg in positional:
         if arg.isdigit():
             val = int(arg)
-            if 1 <= val <= 10 and finger_id is None and target_user is not None:
+            if 1 <= val <= 10 and finger_id is None and explicit_user is not None:
                 finger_id = val
-            elif target_user is None and val > 10:
-                # Treat numeric >10 in first position as numeric UID
-                target_user = arg
-            elif target_user is not None:
+            elif explicit_user is None and val > 10:
+                explicit_user = arg
+            elif explicit_user is not None:
                 print(f"Error: Finger slot must be between 1 and 10 (got '{arg}').", file=sys.stderr)
                 sys.exit(1)
             else:
                 finger_id = val
-        elif target_user is None:
-            target_user = arg
+        elif explicit_user is None:
+            explicit_user = arg
         else:
             print(f"Error: Unexpected argument '{arg}'.", file=sys.stderr)
             print_usage()
             sys.exit(1)
 
-    if not target_user:
-        target_user = os.environ.get("SUDO_USER") or os.environ.get("USER")
-    if not target_user:
-        try:
-            target_user = pwd.getpwuid(os.getuid()).pw_name
-        except Exception:
-            target_user = None
-
-    if not target_user or target_user == "root":
-        print("Error: Target user could not be determined. Please specify a username:", file=sys.stderr)
-        print("  sudo synaptics-bio-delete <username> <slot|--all>", file=sys.stderr)
-        sys.exit(1)
-
     try:
-        user_info = pwd.getpwnam(target_user)
-        target_uid = user_info.pw_uid
-    except KeyError:
-        if target_user.isdigit():
-            target_uid = int(target_user)
-            try:
-                target_user = pwd.getpwuid(target_uid).pw_name
-            except Exception:
-                pass
-        else:
-            print(f"Error: User '{target_user}' does not exist on this system.", file=sys.stderr)
-            sys.exit(1)
+        target_user = bio.resolve_target_user(explicit_user, allow_root=False)
+        target_user, target_uid = bio.lookup_user_account(target_user, allow_numeric_uid=True)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
     if not is_all and finger_id is None:
         print(f"Error: Please specify a finger slot (1-10) or --all to unenroll '{target_user}'.", file=sys.stderr)
         print("Run 'synaptics-bio-delete --list' to see enrolled slots.", file=sys.stderr)
         sys.exit(1)
 
-    # Check identities.json for existing registration
-    cfg_file = os.path.join(opt_dir, "identities.json")
-    enrolled_slots = []
-    if os.path.exists(cfg_file):
-        try:
-            with open(cfg_file, "r", encoding="utf-8") as f:
-                cdata = json.load(f)
-            enrolled_slots = cdata.get("_metadata", {}).get(target_user, {}).get("enrolled_fingers", [])
-        except Exception:
-            pass
+    cdata = bio.load_identities(opt_dir)
+    enrolled_slots = cdata.get("_metadata", {}).get(target_user, {}).get("enrolled_fingers", [])
 
     if not is_all and finger_id is not None and finger_id not in enrolled_slots:
         print(f"Notice: Finger slot #{finger_id} is not recorded in identities.json for user '{target_user}'.")
@@ -216,7 +175,6 @@ def main():
         else:
             print(f"User '{target_user}' currently has no enrolled finger slots recorded.")
 
-    # Interactive confirmation prompt (before acquiring hardware lock)
     if not force:
         if is_all:
             prompt_msg = f"Are you sure you want to completely unenroll '{target_user}' and purge ALL templates from sensor? [y/N]: "
@@ -238,50 +196,10 @@ def main():
         print(f"Error: {base_enroll_exe} not found.", file=sys.stderr)
         sys.exit(1)
 
-    # Acquire hardware mutex lock
-    lock_fd = bio.acquire_hardware_lock(mode="interactive", timeout=3.5)
-    if not lock_fd:
+    session = bio.SensorSession("delete", mode="interactive", lock_timeout=3.5, uid=0)
+    if not session.acquire():
         print("Error: Another biometric process is currently accessing the sensor. Please wait and try again.", file=sys.stderr)
         sys.exit(1)
-
-    pid = os.getpid()
-    container_name = f"synaptics-bio-delete-{pid}"
-    patched_exe_name = f"delete-{target_uid}-{pid}.exe"
-    patched_exe_path = os.path.join(opt_dir, patched_exe_name)
-    clean_env = bio.get_clean_env(0)
-    container_state = {"needs_rm": False}
-
-    def cleanup():
-        if container_state["needs_rm"]:
-            try:
-                subprocess.run(
-                    ["podman", "rm", "-f", container_name],
-                    env=clean_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3,
-                )
-            except Exception:
-                pass
-            container_state["needs_rm"] = False
-        if os.path.exists(patched_exe_path):
-            try:
-                os.remove(patched_exe_path)
-            except Exception:
-                pass
-        bio.release_hardware_lock(lock_fd)
-
-    atexit.register(cleanup)
-
-    def sig_handler(signum, frame):
-        sys.exit(1)
-
-    signal.signal(signal.SIGTERM, sig_handler)
-    signal.signal(signal.SIGINT, sig_handler)
-    try:
-        signal.signal(signal.SIGHUP, sig_handler)
-    except Exception:
-        pass
 
     print("==========================================================")
     print("   Synaptics Fingerprint Deletion")
@@ -293,149 +211,118 @@ def main():
         print(f"Action      : Delete Finger Slot #{finger_id}")
     print("==========================================================")
 
-    # 1. Clean up stale root-owned processes/containers
-    subprocess.run(["pkill", "-u", "0", "-x", "identify.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["pkill", "-u", "0", "-x", "enroll.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["podman", "rm", "-f", container_name], env=clean_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    # 2. Disable USB autosuspend dynamically across sysfs
-    bio.ensure_usb_powered()
-
-    # 3. Reset USB device to ensure clean state
+    bio.kill_stale_sensor_procs(0, include_enroll=True)
     print("[Fingerprint] Initializing sensor hardware...", flush=True)
+    dev_path = bio.reset_usb_sensor()
+    if not dev_path or not os.path.exists(dev_path):
+        print("Error: Synaptics 06cb:0081 sensor not found on USB.", file=sys.stderr)
+        sys.exit(1)
+
+    patched_exe_path = session.register_temp_file(
+        bio.create_runtime_exe_path("delete", target_uid, session.pid)
+    )
     try:
-        subprocess.run(["usbreset", "06cb:0081"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-    except Exception:
-        pass
-    time.sleep(1.5)
+        bio.patch_delete_binary(base_enroll_exe, patched_exe_path, target_uid, None if is_all else finger_id)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
-    uids_to_purge = [target_uid]
-    image = bio.find_container_image(clean_env)
-    deleted = False
+    cmd = bio.build_podman_wine_cmd(
+        container_name=session.container_name,
+        dev_path=dev_path,
+        opt_dir=opt_dir,
+        exe_in_container=bio.CONTAINER_HARNESS_PATH,
+        uid=0,
+        winedebug="fixme-all,err-all",
+        extra_ro_binds=[(patched_exe_path, bio.CONTAINER_HARNESS_PATH)],
+    )
 
-    for idx, current_uid in enumerate(uids_to_purge):
-        if idx > 0:
-            time.sleep(1.5)
-        dev_path = bio.get_usb_dev_path()
-        if not dev_path or not os.path.exists(dev_path):
-            time.sleep(1.0)
-            dev_path = bio.get_usb_dev_path()
-        if not dev_path or not os.path.exists(dev_path):
-            print("Error: Synaptics 06cb:0081 sensor not found on USB.", file=sys.stderr)
-            break
+    saw_delete_ioctl = False
+    delete_complete_ok = False
+    delete_error_hr = None
+    payload_error_hr = None
 
-        try:
-            bio.patch_delete_binary(base_enroll_exe, patched_exe_path, current_uid, None if is_all else finger_id)
-        except ValueError as e:
-            print(f"Error: {e}", file=sys.stderr)
-            break
+    with bio.SessionLogger(bio.resolve_log_path("delete", 0)) as logger:
+        action_desc = "ALL" if is_all else f"slot #{finger_id}"
+        logger.write(
+            f"\n--- Deletion started at {time.ctime()} (User: {target_user}, UID: {target_uid}, Target: {action_desc}) ---\n"
+        )
 
-        cmd = [
-            "podman", "run", "--rm",
-            "--init",
-            "--name", container_name,
-            "--net=none",
-            "--cap-drop=ALL",
-            "--security-opt", "label=disable",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
-            "--device", dev_path,
-            "-e", "HOME=/tmp",
-            "-e", "WINEPREFIX=/tmp/.wine",
-            "-e", "WINEPATH=/usr/lib/gcc/x86_64-w64-mingw32/10-win32;/usr/x86_64-w64-mingw32/lib",
-            "-e", "WINEDEBUG=fixme-all,err-all",
-            "-w", opt_dir,
-            "-e", "USB_SCRIPT=/tmp/usb-trace.txt",
-            "-v", f"{opt_dir}:{opt_dir}",
-            image,
-            "sh", "-c",
-            'mkdir -p /tmp/.wine/drive_c && cp "$1/usb.txt" /tmp/.wine/drive_c/usb.txt && exec wine64 "./$2"',
-            "_", opt_dir, patched_exe_name,
-        ]
-
-        proc = None
-        saw_delete_ioctl = False
-        delete_complete_ok = False
-        delete_error_hr = None
-        try:
-            print(f"[Fingerprint] Sending deletion command to on-chip storage (UID/RID: {current_uid})...", flush=True)
-            container_state["needs_rm"] = True
-            proc = subprocess.Popen(
-                cmd,
-                env=clean_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                bufsize=1,
-            )
-
-            for line in proc.stdout:
-                stripped = line.strip()
-                if "about to 442034" in stripped:
-                    saw_delete_ioctl = True
-                elif saw_delete_ioctl and stripped.startswith("Complete:"):
-                    if stripped == "Complete: 0":
-                        delete_complete_ok = True
-                    else:
-                        delete_error_hr = stripped
-
-            proc.wait()
-
-            if saw_delete_ioctl and delete_complete_ok and proc.returncode == 0:
-                deleted = True
-            elif delete_error_hr:
-                print(f"[Fingerprint] Sensor returned error for delete IOCTL: {delete_error_hr}", file=sys.stderr)
-
-        except KeyboardInterrupt:
-            print("\n[Fingerprint] Deletion canceled by user.", flush=True)
-            break
-        except Exception as e:
-            print(f"\n[Fingerprint] Error during deletion (UID: {current_uid}): {e}", file=sys.stderr)
-        finally:
-            clean_container_exit = False
-            if proc is not None:
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=2)
-                    except Exception:
-                        try:
-                            proc.kill()
-                            proc.wait(timeout=1)
-                        except Exception:
-                            pass
-                elif proc.returncode == 0:
-                    clean_container_exit = True
-            if container_state["needs_rm"] and not clean_container_exit:
-                subprocess.run(["podman", "rm", "-f", container_name], env=clean_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            container_state["needs_rm"] = False
-            if os.path.exists(patched_exe_path):
+        def _on_line(line):
+            nonlocal saw_delete_ioctl, delete_complete_ok, delete_error_hr, payload_error_hr
+            logger.write(line)
+            stripped = line.strip()
+            if "about to 442034" in stripped:
+                saw_delete_ioctl = True
+            elif saw_delete_ioctl and stripped.startswith("Complete:"):
+                if stripped == "Complete: 0":
+                    delete_complete_ok = True
+                else:
+                    delete_error_hr = stripped
+            elif saw_delete_ioctl and "Got back 0x" in stripped and "bytes:" in stripped:
+                hex_part = stripped.split("bytes:", 1)[1].strip()
                 try:
-                    os.remove(patched_exe_path)
-                except Exception:
+                    raw = bytes.fromhex(hex_part)
+                    if len(raw) >= 4:
+                        hr = struct.unpack_from("<I", raw, 0)[0]
+                        if hr & 0x80000000:
+                            payload_error_hr = f"0x{hr:08x}"
+                except ValueError:
                     pass
 
+        print(f"[Fingerprint] Sending deletion command to on-chip storage (UID/RID: {target_uid})...", flush=True)
+        returncode = None
+        timed_out = False
         try:
-            subprocess.run(["usbreset", "06cb:0081"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-        except Exception:
-            pass
-
-    if deleted:
-        try:
-            bio.update_identities_after_delete(opt_dir, target_user, None if is_all else finger_id)
+            returncode, timed_out = session.run_monitored(
+                cmd,
+                _on_line,
+                total_timeout=30.0,
+                idle_timeout=20.0,
+                cwd=opt_dir,
+            )
+        except KeyboardInterrupt:
+            print("\n[Fingerprint] Deletion canceled by user.", flush=True)
+            sys.exit(1)
         except Exception as e:
-            print(f"Warning: could not update identities.json: {e}", file=sys.stderr)
-        print("")
-        print("==========================================================")
-        if is_all:
-            print(f"Success: User '{target_user}' completely unenrolled.")
-            print("All on-chip fingerprint templates have been purged.")
-        else:
-            print(f"Success: Finger slot #{finger_id} deleted for user '{target_user}'.")
-            print("Template removed from on-chip secure storage.")
-        print("==========================================================")
-        sys.exit(0)
-    else:
+            print(f"\n[Fingerprint] Error during deletion (UID: {target_uid}): {e}", file=sys.stderr)
+        finally:
+            session.remove_temp_files()
+            bio.ensure_calibration_permissions(opt_dir)
+            bio.reset_usb_sensor(wait_ready=False)
+
+        if timed_out:
+            logger.write("Result: TIMEOUT\n")
+            print("\n[Fingerprint] Hardware deletion timed out.", file=sys.stderr)
+            sys.exit(1)
+
+        deleted = (
+            saw_delete_ioctl
+            and delete_complete_ok
+            and payload_error_hr is None
+            and (returncode == 0)
+        )
+        if deleted:
+            try:
+                bio.update_identities_after_delete(opt_dir, target_user, None if is_all else finger_id)
+            except Exception as e:
+                print(f"Warning: could not update identities.json: {e}", file=sys.stderr)
+            logger.write("Result: SUCCESS\n")
+            print("")
+            print("==========================================================")
+            if is_all:
+                print(f"Success: User '{target_user}' completely unenrolled.")
+                print("All on-chip fingerprint templates have been purged.")
+            else:
+                print(f"Success: Finger slot #{finger_id} deleted for user '{target_user}'.")
+                print("Template removed from on-chip secure storage.")
+            print("==========================================================")
+            sys.exit(0)
+
+        err_detail = delete_error_hr or payload_error_hr
+        logger.write(f"Result: FAILED (err={err_detail}, rc={returncode})\n")
+        if err_detail:
+            print(f"[Fingerprint] Sensor returned error for delete IOCTL: {err_detail}", file=sys.stderr)
         print("\n[Fingerprint] Hardware deletion command could not be completed.", file=sys.stderr)
         sys.exit(1)
 

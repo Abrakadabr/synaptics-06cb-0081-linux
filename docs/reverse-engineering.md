@@ -125,3 +125,5 @@ This patch bypasses the null dereference and allows the driver initialization lo
 The sensor requires a 40,780-byte `CalibrationData.blob` containing factory optical calibration matrix parameters.
 - **On Dual-Boot Systems:** Can be extracted directly from the Windows registry at `SYSTEM\ControlSet001\Enum\USB\VID_06CB&PID_0081\<Device>\Device Parameters\Device Data\CalibrationData`.
 - **On Standalone Linux:** If missing, the driver automatically performs an on-chip recalibration sequence upon initial run and saves `CalibrationData.blob` to disk for subsequent instant startups (~2.5s).
+
+For raw USB and UMDF IOCTL packet capture notes recorded during reverse engineering, see [`docs/protocol-notes.txt`](protocol-notes.txt).
